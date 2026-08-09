@@ -15,6 +15,7 @@ import { TextureCollector, extractMaterial } from './materials.js';
 import { extractAttribute, extractIndices, maxIndex, GLType } from './geometry.js';
 import { analyzeShaders, resolveSemantic, findPositionDecode } from './semantics.js';
 import { readBoneMatrices, compactSkin } from './skinning.js';
+import { ShaderCapture } from './transformfeedback.js';
 
 /** Uniform names that carry an object's world transform, by engine convention. */
 const MODEL_MATRIX_NAMES = new Set([
@@ -59,12 +60,14 @@ export class GLRipper {
 		this.programInfo = new WeakMap();
 		/** WebGLProgram -> resolved sampler uniform locations. */
 		this.samplerCache = new WeakMap();
+		/** Runs the page's own vertex shader to capture what it computes. */
+		this.shaderCapture = isWebGL2 ? new ShaderCapture(gl, this.state) : null;
 
 		this.clearCount = 0;
 		this.captureMs = 0;
 		this.stats = {
 			draws: 0, skippedNoPosition: 0, skippedMode: 0, skippedScreenSpace: 0,
-			skippedImplausible: 0, decodedDraws: 0, unknownAttributes: new Set(),
+			skippedImplausible: 0, decodedDraws: 0, shaderCaptured: 0, unknownAttributes: new Set(),
 		};
 
 		this._install();
@@ -99,7 +102,7 @@ export class GLRipper {
 		this.state.attribSlowPath = 0;
 		this.stats = {
 			draws: 0, skippedNoPosition: 0, skippedMode: 0, skippedScreenSpace: 0,
-			skippedImplausible: 0, decodedDraws: 0, unknownAttributes: new Set(),
+			skippedImplausible: 0, decodedDraws: 0, shaderCaptured: 0, unknownAttributes: new Set(),
 		};
 		log.info('capture', 'frame capture started');
 	}
@@ -121,6 +124,7 @@ export class GLRipper {
 				buffersRead: this.bufferCache.size,
 				attribFastPath: this.state.attribFastPath,
 				attribSlowPath: this.state.attribSlowPath,
+				shaderCaptured: this.stats.shaderCaptured,
 			},
 		};
 
@@ -408,11 +412,51 @@ export class GLRipper {
 			return;
 		}
 
+		// --- shader capture --------------------------------------------------
+		// Re-run the page's own vertex shader and take what it computes, rather
+		// than reproducing its arithmetic ourselves. Whatever the shader does to
+		// the raw attribute — quantization decode, skinning, deformation — is
+		// already applied in the result.
+		let shaderResult = null;
+		if (this.shaderCapture && this.settings?.shaderCapture !== false) {
+			// The same vertex range the attributes were read from, so the captured
+			// positions line up one-to-one with them and with the index buffer.
+			shaderResult = this.shaderCapture.capture({
+				realProgram: program,
+				sources: this.state.getProgramSources(program),
+				uniforms: info.uniforms,
+				attributes: info.attributes,
+				first: vertexFirst,
+				count: vertexCount,
+			});
+		}
+
+		let dedupeKey = this.settings?.dedupeMeshes ? dedupeParts.join('|') : null;
+		let shaderTransform = null;
+
+		if (shaderResult) {
+			attributes[Semantic.POSITION] = {
+				array: shaderResult.positions,
+				components: 3,
+			};
+			// Captured positions depend on this draw's uniforms, not only on its
+			// buffers, so two draws sharing geometry are no longer necessarily
+			// the same mesh.
+			dedupeKey = null;
+			shaderTransform = shaderResult.viewMatrix
+				? { matrix: shaderResult.viewMatrix, isModelView: true }
+				: null;
+
+			this.stats.shaderCaptured++;
+		}
+
 		// --- quantization decode --------------------------------------------
 		// The shader reconstructs packed positions as value * scale + offset.
 		// The uniforms change per mesh, so they are read per draw rather than
 		// cached with the program.
-		if (info.decode) {
+		// Only needed when the shader was not run for us; if it was, the decode
+		// is already baked into the captured positions.
+		if (info.decode && !shaderResult) {
 			this._applyPositionDecode(program, info.decode, position);
 		}
 
@@ -425,7 +469,9 @@ export class GLRipper {
 		// --- transform -----------------------------------------------------
 		let transform = null;
 		if (this.settings?.preserveTransforms) {
-			transform = this._readModelMatrix(program, info.uniforms);
+			// Shader capture neutralised the camera to get object-space positions,
+			// so the matrix it set aside is the one that places this object.
+			transform = shaderTransform ?? this._readModelMatrix(program, info.uniforms);
 		}
 
 		// --- skinning ------------------------------------------------------
@@ -471,7 +517,8 @@ export class GLRipper {
 				.map(u => u.name),
 			instanceCount: instanceCount ?? 1,
 			instanceMatrices,
-			dedupeKey: this.settings?.dedupeMeshes ? dedupeParts.join('|') : null,
+			dedupeKey,
+			shaderCaptured: Boolean(shaderResult),
 		});
 	}
 
@@ -683,6 +730,7 @@ export class GLRipper {
 
 	dispose() {
 		this.reader.dispose();
+		this.shaderCapture?.dispose();
 		this.cancel();
 	}
 }

@@ -448,6 +448,53 @@ test('quantized positions are decoded, not exported packed', async () => {
 	await page.close();
 });
 
+test('geometry that only exists after the vertex shader runs is captured exactly', async () => {
+	// The fixture's final shape mixes axes together using literal constants, so
+	// there is no scale/offset uniform pair for any matcher to discover. The
+	// only way to obtain these vertices is to run the shader — which is the
+	// whole point of the transform-feedback path.
+	const page = await context.newPage();
+	await page.goto('/shader-deformed.html');
+	await page.waitForFunction(() => window.FRAMES > 2);
+
+	const expected = await page.evaluate(() => window.EXPECTED);
+	const file = await captureScene(page);
+	const { json, bin } = parseGLB(file.data);
+
+	expect(json.meshes).toHaveLength(1);
+	const primitive = json.meshes[0].primitives[0];
+	const accessor = json.accessors[primitive.attributes.POSITION];
+
+	// Capture is per-vertex, so the page's own index buffer stays valid and
+	// every other attribute remains aligned with it.
+	expect(accessor.count).toBe(expected.vertexCount);
+	expect(primitive.indices, 'indexing must be preserved').toBeDefined();
+	expect(json.accessors[primitive.indices].count).toBe(expected.triangleCount * 3);
+
+	for (let axis = 0; axis < 3; axis++) {
+		expect(
+			Math.abs(accessor.min[axis] - expected.min[axis]),
+			`min[${axis}] expected ${expected.min[axis]}, got ${accessor.min[axis]}`
+		).toBeLessThan(0.01);
+		expect(
+			Math.abs(accessor.max[axis] - expected.max[axis]),
+			`max[${axis}] expected ${expected.max[axis]}, got ${accessor.max[axis]}`
+		).toBeLessThan(0.01);
+	}
+
+	// Every vertex must match what the shader computes, in order.
+	const positions = readAccessor(json, bin, primitive.attributes.POSITION);
+	expect(positions.length).toBe(expected.vertices.length);
+	for (let i = 0; i < expected.vertices.length; i++) {
+		expect(
+			Math.abs(positions[i] - expected.vertices[i]),
+			`component ${i}: expected ${expected.vertices[i]}, got ${positions[i]}`
+		).toBeLessThan(0.01);
+	}
+
+	await page.close();
+});
+
 test('an on-demand viewer stays armed while idle and fires once it draws', async () => {
 	// This is the Sketchfab shape: the viewer renders one frame and then stops
 	// until you touch it. Arming must persist across idle frames rather than

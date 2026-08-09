@@ -79,6 +79,13 @@ export const SETTINGS = {
 		label: 'Minimum clears',
 		help: 'Legacy clear-based boundary only: how many clear() calls to wait for before finishing a capture.',
 	},
+	shaderCapture: {
+		group: 'Capture',
+		type: 'bool',
+		default: true,
+		label: 'Run the page\'s shader to capture geometry',
+		help: 'Re-runs the vertex shader with rasterization off and reads back what it computed. Handles compressed meshes, skinning and any procedural deformation without having to recognise each engine\'s scheme. WebGL2 only; falls back to reading raw vertex attributes.',
+	},
 	dedupeMeshes: {
 		group: 'Capture',
 		type: 'bool',
