@@ -32,6 +32,9 @@ const MODEL_VIEW_NAMES = new Set(['modelviewmatrix', 'umodelviewmatrix', 'mvmatr
  */
 const MAX_PLAUSIBLE_VERTICES = 8_000_000;
 
+/** vec2/vec3/vec4, mat3, mat4 — anything that could carry a transform or decode. */
+const TRANSFORM_UNIFORM_TYPES = new Set([0x8b50, 0x8b51, 0x8b52, 0x8b5b, 0x8b5c]);
+
 export class GLRipper {
 	constructor(gl, isWebGL2, { onFrameCaptured, onDrawWhileArmed } = {}) {
 		this.gl = gl;
@@ -60,7 +63,7 @@ export class GLRipper {
 		this.clearCount = 0;
 		this.captureMs = 0;
 		this.stats = {
-			draws: 0, skippedNoPosition: 0, skippedMode: 0,
+			draws: 0, skippedNoPosition: 0, skippedMode: 0, skippedScreenSpace: 0,
 			skippedImplausible: 0, unknownAttributes: new Set(),
 		};
 
@@ -95,7 +98,7 @@ export class GLRipper {
 		this.state.attribFastPath = 0;
 		this.state.attribSlowPath = 0;
 		this.stats = {
-			draws: 0, skippedNoPosition: 0, skippedMode: 0,
+			draws: 0, skippedNoPosition: 0, skippedMode: 0, skippedScreenSpace: 0,
 			skippedImplausible: 0, unknownAttributes: new Set(),
 		};
 		log.info('capture', 'frame capture started');
@@ -333,8 +336,20 @@ export class GLRipper {
 			}
 		}
 
-		if (!attributes[Semantic.POSITION]) {
+		const position = attributes[Semantic.POSITION];
+		if (!position) {
 			this.stats.skippedNoPosition++;
+			return;
+		}
+
+		// A two-component position is a screen-space quad, not model geometry:
+		// post-processing passes (TAA, tonemapping, bloom, SSAO) draw a triangle
+		// or quad in NDC with a vec2 attribute. Capturing those stacks the
+		// compositor's internals into the scene and can easily outnumber the
+		// real meshes, which is exactly what made a Sketchfab rip unreadable.
+		if (position.components < 3) {
+			this.stats.skippedScreenSpace++;
+			log.trace('geometry', `skipping a screen-space pass (${position.components}-component position)`);
 			return;
 		}
 
@@ -385,8 +400,11 @@ export class GLRipper {
 			// mesh both look wrong, but need opposite fixes, and the source
 			// attribute type plus the uniforms in play distinguish them.
 			sourceTypes,
-			mat4Uniforms: info.uniforms
-				.filter(u => u.type === gl.FLOAT_MAT4)
+			// Quantized meshes are expanded by a decode uniform, which is often a
+			// vec3/vec4 scale and offset rather than a matrix — so reporting only
+			// mat4 names hid the very thing needed to identify it.
+			transformUniforms: info.uniforms
+				.filter(u => TRANSFORM_UNIFORM_TYPES.has(u.type))
 				.map(u => u.name),
 			instanceCount: instanceCount ?? 1,
 			instanceMatrices,

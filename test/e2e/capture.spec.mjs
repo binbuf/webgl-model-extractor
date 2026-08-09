@@ -377,6 +377,36 @@ test('the page keeps rendering while textures are read back', async () => {
 	await page.close();
 });
 
+test('post-processing passes are not captured as geometry', async () => {
+	// A real site's compositor chain (TAA, tonemap, bloom) draws fullscreen
+	// quads with a two-component screen-space position. Those outnumbered the
+	// actual meshes more than two to one on Sketchfab and buried the model.
+	const page = await context.newPage();
+	await page.goto('/postprocess.html');
+	await page.waitForFunction(() => window.FRAMES > 2);
+
+	const expected = await page.evaluate(() => window.EXPECTED);
+	const file = await captureScene(page);
+	const { json, bin } = parseGLB(file.data);
+
+	expect(json.meshes, 'only the 3D mesh may be exported').toHaveLength(expected.meshCount);
+	expect(json.nodes, 'the screen quads must not become nodes').toHaveLength(expected.meshCount);
+
+	const primitive = json.meshes[0].primitives[0];
+	const accessor = json.accessors[primitive.attributes.POSITION];
+	expect(accessor.count).toBe(expected.vertexCount);
+	expect(accessor.type).toBe('VEC3');
+
+	// The cube, not a quad: bounds must span all three axes.
+	expect(accessor.min).toEqual([-1, -1, -1]);
+	expect(accessor.max).toEqual([1, 1, 1]);
+
+	const positions = readAccessor(json, bin, primitive.attributes.POSITION);
+	expect(Array.from(positions.slice(0, 3))).toEqual([-1, -1, -1]);
+
+	await page.close();
+});
+
 test('an on-demand viewer stays armed while idle and fires once it draws', async () => {
 	// This is the Sketchfab shape: the viewer renders one frame and then stops
 	// until you touch it. Arming must persist across idle frames rather than

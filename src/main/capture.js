@@ -541,7 +541,7 @@ function reportGeometry(results, scene) {
 			withTransform++;
 			if (draw.transform.isModelView) modelViewOnly++;
 		}
-		for (const name of draw.mat4Uniforms ?? []) uniformNames.add(name);
+		for (const name of draw.transformUniforms ?? []) uniformNames.add(name);
 	}
 
 	// Bounds across the whole scene, and the largest single mesh, sampled.
@@ -571,7 +571,8 @@ function reportGeometry(results, scene) {
 		drawsWithTransform: withTransform,
 		drawsUsingModelViewOnly: modelViewOnly,
 		drawsTotal: draws.length,
-		mat4Uniforms: [...uniformNames].slice(0, 24),
+		screenSpacePassesSkipped: results.reduce((sum, r) => sum + (r.stats?.skippedScreenSpace ?? 0), 0),
+		transformUniforms: [...uniformNames].slice(0, 32),
 	};
 
 	log.info('geometry', 'geometry report', report);
