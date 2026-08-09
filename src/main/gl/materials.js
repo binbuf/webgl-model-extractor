@@ -104,6 +104,7 @@ export class TextureCollector {
 		this.cache = new Map();
 		this.skipped = 0;
 		this.read = 0;
+		this.samplersWithoutTexture = 0;
 		this._nextKey = 0;
 		this._pending = [];
 	}
@@ -229,20 +230,42 @@ export function extractMaterial(gl, state, program, uniforms, collector, sampler
 	let samplers = samplerCache?.get(program);
 	if (!samplers) {
 		samplers = [];
+		const unmapped = [];
+
 		for (const uniform of uniforms) {
 			if (uniform.type !== gl.SAMPLER_2D) continue;
+
 			const slot = slotForUniform(uniform.name);
-			if (!slot) {
-				log.trace('materials', 'unmapped sampler uniform:', uniform.name);
-				continue;
-			}
+			let location = null;
 			try {
-				const location = gl.getUniformLocation(program, uniform.name);
-				if (location) samplers.push({ name: uniform.name, slot, location });
+				location = gl.getUniformLocation(program, uniform.name);
 			} catch (error) {
 				log.trace('materials', `could not locate sampler ${uniform.name}:`, error);
 			}
+			if (!location) continue;
+
+			if (slot) {
+				samplers.push({ name: uniform.name, slot, location });
+			} else {
+				unmapped.push({ name: uniform.name, slot: null, location });
+			}
 		}
+
+		// A mesh exported with no texture reads as a broken capture, when the
+		// real problem is only that a sampler was named something unfamiliar.
+		// Rather than drop them, the first unrecognised sampler that actually has
+		// a texture bound is taken as the base color.
+		if (!samplers.length && unmapped.length) {
+			samplers.push({ ...unmapped[0], slot: 'baseColor', guessed: true });
+		}
+
+		// Reported at info, not trace: this is the first thing worth knowing when
+		// geometry arrives without materials.
+		log.info('materials', 'sampler uniforms in this program', {
+			mapped: samplers.map(s => `${s.name}->${s.slot}${s.guessed ? ' (guessed)' : ''}`),
+			unmapped: unmapped.map(u => u.name),
+		});
+
 		samplerCache?.set(program, samplers);
 	}
 
@@ -261,7 +284,11 @@ export function extractMaterial(gl, state, program, uniforms, collector, sampler
 		if (typeof unit !== 'number' || unit < 0 || unit > 31) continue;
 
 		const texture = state.getTextureAt(unit);
-		if (!texture) continue;
+		if (!texture) {
+			collector.samplersWithoutTexture++;
+			log.debug('materials', `sampler ${sampler.name} points at unit ${unit}, but no texture is bound there`);
+			continue;
+		}
 
 		const entry = collector.acquire(texture);
 		if (!entry) continue;

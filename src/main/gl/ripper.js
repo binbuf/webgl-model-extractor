@@ -118,6 +118,8 @@ export class GLRipper {
 				...this.stats,
 				unknownAttributes: [...this.stats.unknownAttributes],
 				texturesPending: this.collector?.pendingCount ?? 0,
+				texturesSkipped: this.collector?.skipped ?? 0,
+				samplersWithoutTexture: this.collector?.samplersWithoutTexture ?? 0,
 				// Where the frame went. If captureMs is large, the freeze is
 				// draw-time work; if it is small, the cost is downstream.
 				captureMs: Math.round(this.captureMs),
