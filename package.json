@@ -1,0 +1,16 @@
+{
+  "name": "webglripper",
+  "version": "0.7.0",
+  "description": "Rip models and textures from WebGL and WebGPU applications",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "build": "node build.mjs",
+    "watch": "node build.mjs --watch",
+    "test": "node --test test/unit.test.mjs",
+    "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\""
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}

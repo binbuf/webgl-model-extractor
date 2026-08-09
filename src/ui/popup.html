@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+	<meta charset="utf-8">
+	<title>WebGL Ripper</title>
+	<link rel="stylesheet" href="ui.css">
+	<style>
+		body { width: 300px; }
+		.wrap { padding: 14px 16px 16px; }
+		h1 { font-size: 15px; }
+		.state { display: flex; align-items: center; gap: 8px; margin: 12px 0 6px; }
+		.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; }
+		.dot.ok { background: var(--ok); }
+		.dot.err { background: var(--danger); }
+		.dot.busy { background: var(--accent); }
+		.state span { font-size: 13px; font-weight: 500; }
+		#message { color: var(--muted); font-size: 12px; min-height: 30px; margin-bottom: 10px; }
+		#capture { width: 100%; padding: 10px; font-size: 14px; }
+		.links { display: flex; gap: 12px; margin-top: 12px; font-size: 12px; }
+		.links a { cursor: pointer; }
+		.stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin: 8px 0; }
+		.stats div { text-align: center; }
+		.stats b { display: block; font-size: 14px; font-variant-numeric: tabular-nums; }
+		.stats span { font-size: 10px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+		.hidden { display: none; }
+	</style>
+</head>
+<body>
+	<div class="wrap">
+		<h1>WebGL Ripper</h1>
+		<div class="state"><span class="dot" id="dot"></span><span id="stage">Idle</span></div>
+		<div id="message">Press capture while the 3D scene is rendering.</div>
+		<div class="stats hidden" id="stats">
+			<div><b id="s-meshes">0</b><span>meshes</span></div>
+			<div><b id="s-tris">0</b><span>triangles</span></div>
+			<div><b id="s-tex">0</b><span>textures</span></div>
+		</div>
+		<button id="capture">Capture scene</button>
+		<div class="links">
+			<a id="options">Options</a>
+			<a id="shortcuts">Shortcut</a>
+		</div>
+	</div>
+	<script src="popup.js"></script>
+</body>
+</html>

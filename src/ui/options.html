@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+	<meta charset="utf-8">
+	<title>WebGL Ripper — Options</title>
+	<link rel="stylesheet" href="ui.css">
+</head>
+<body>
+	<div class="wrap">
+		<h1>WebGL Ripper</h1>
+		<p class="sub">Defaults are tuned for maximum-fidelity capture. Changes apply immediately to open tabs.</p>
+
+		<div class="note">
+			Capture with the extension shortcut, the toolbar button, the page context menu, or the in-page hotkey below.
+			The extension shortcut is rebindable at <a href="#" id="shortcuts">chrome://extensions/shortcuts</a>.
+		</div>
+
+		<form id="form"></form>
+
+		<div class="bar">
+			<button type="button" id="save">Save</button>
+			<button type="button" class="secondary" id="reset">Restore defaults</button>
+			<span class="status" id="status"></span>
+		</div>
+	</div>
+	<script src="options.js"></script>
+</body>
+</html>

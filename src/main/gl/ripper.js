@@ -1,0 +1,511 @@
+/**
+ * Per-context capture.
+ *
+ * One instance wraps one WebGLRenderingContext / WebGL2RenderingContext. It
+ * shadows the state it needs, and while armed it turns each draw call into a
+ * mesh in the shared Scene IR.
+ */
+
+import { interceptAll, override } from '../interceptor.js';
+import { log } from '../../shared/log.js';
+import { Semantic, PrimitiveMode } from '../../shared/ir.js';
+import { GLState } from './state.js';
+import { TextureReader } from './textures.js';
+import { TextureCollector, extractMaterial } from './materials.js';
+import { extractAttribute, extractIndices, maxIndex, GLType } from './geometry.js';
+import { analyzeShaders, resolveSemantic } from './semantics.js';
+
+/** Uniform names that carry an object's world transform, by engine convention. */
+const MODEL_MATRIX_NAMES = new Set([
+	'modelmatrix', 'model', 'umodelmatrix', 'u_model', 'world', 'worldmatrix',
+	'matrix_model', 'uworld', 'objectmatrix', 'mmatrix',
+]);
+
+/** three.js exposes view*model rather than model; usable only with the view inverse. */
+const MODEL_VIEW_NAMES = new Set(['modelviewmatrix', 'umodelviewmatrix', 'mvmatrix', 'modelview']);
+
+export class GLRipper {
+	constructor(gl, isWebGL2, { onFrameCaptured } = {}) {
+		this.gl = gl;
+		this.isWebGL2 = isWebGL2;
+		this.state = new GLState(gl, isWebGL2);
+		this.reader = new TextureReader(gl, isWebGL2);
+		this.onFrameCaptured = onFrameCaptured ?? (() => {});
+
+		this.enabled = true;
+		this.armed = false;
+		this.capturing = false;
+
+		/** Draws collected for the frame in progress. */
+		this.draws = [];
+		this.collector = null;
+		this.settings = null;
+
+		/** Per-frame buffer read cache; getBufferSubData stalls the pipeline. */
+		this.bufferCache = new Map();
+		/** WebGLProgram -> reflection + shader semantics. */
+		this.programInfo = new WeakMap();
+
+		this.clearCount = 0;
+		this.stats = { draws: 0, skippedNoPosition: 0, skippedMode: 0, unknownAttributes: new Set() };
+
+		this._install();
+	}
+
+	// ------------------------------------------------------------ lifecycle
+
+	arm(settings) {
+		this.settings = settings;
+		this.armed = true;
+		this.clearCount = 0;
+		log.debug('capture', 'ripper armed');
+	}
+
+	cancel() {
+		this.armed = false;
+		this.capturing = false;
+		this.draws = [];
+		this.bufferCache.clear();
+		this.collector = null;
+	}
+
+	beginFrame() {
+		if (!this.armed || this.capturing) return;
+		this.capturing = true;
+		this.armed = false;
+		this.draws = [];
+		this.bufferCache.clear();
+		this.collector = new TextureCollector(this.gl, this.state, this.reader, this.settings);
+		this.stats = { draws: 0, skippedNoPosition: 0, skippedMode: 0, unknownAttributes: new Set() };
+		log.info('capture', 'frame capture started');
+	}
+
+	endFrame() {
+		if (!this.capturing) return null;
+		this.capturing = false;
+
+		const result = {
+			draws: this.draws,
+			collector: this.collector,
+			stats: {
+				...this.stats,
+				unknownAttributes: [...this.stats.unknownAttributes],
+				texturesRead: this.collector?.read ?? 0,
+				texturesSkipped: this.collector?.skipped ?? 0,
+			},
+		};
+
+		this.draws = [];
+		this.bufferCache.clear();
+		this.collector = null;
+
+		log.info('capture', `frame capture finished: ${result.draws.length} usable draws`, result.stats);
+		this.onFrameCaptured(result, this);
+		return result;
+	}
+
+	// -------------------------------------------------------------- helpers
+
+	_readBuffer(buffer) {
+		if (!buffer) return null;
+		if (this.bufferCache.has(buffer)) return this.bufferCache.get(buffer);
+		const data = this.state.readBuffer(buffer);
+		this.bufferCache.set(buffer, data);
+		return data;
+	}
+
+	/** Reflect a program once and cache: attributes, uniforms, shader semantics. */
+	_getProgramInfo(program) {
+		let info = this.programInfo.get(program);
+		if (info) return info;
+
+		const gl = this.gl;
+		const attributes = [];
+		const uniforms = [];
+
+		try {
+			const attributeCount = gl.getProgramParameter(program, gl.ACTIVE_ATTRIBUTES) ?? 0;
+			for (let i = 0; i < attributeCount; i++) {
+				const active = gl.getActiveAttrib(program, i);
+				if (!active) continue;
+				const loc = gl.getAttribLocation(program, active.name);
+				if (loc < 0) continue;
+				attributes.push({ name: active.name, loc, size: active.size, type: active.type });
+			}
+
+			const uniformCount = gl.getProgramParameter(program, gl.ACTIVE_UNIFORMS) ?? 0;
+			for (let i = 0; i < uniformCount; i++) {
+				const active = gl.getActiveUniform(program, i);
+				if (!active) continue;
+				uniforms.push({ name: active.name, size: active.size, type: active.type });
+			}
+		} catch (error) {
+			log.debug('geometry', 'program reflection failed:', error);
+		}
+
+		const sources = this.state.getProgramSources(program);
+		const semantics = analyzeShaders(sources);
+
+		if (semantics.size) {
+			log.debug('geometry', 'shader analysis identified:', Object.fromEntries(semantics));
+		} else if (sources?.vertex) {
+			log.debug('geometry', 'shader analysis found nothing; falling back to heuristics');
+		}
+
+		info = { attributes, uniforms, semantics };
+		this.programInfo.set(program, info);
+		return info;
+	}
+
+	/** Look for a world-transform uniform to use as the node matrix. */
+	_readModelMatrix(program, uniforms) {
+		const gl = this.gl;
+		for (const uniform of uniforms) {
+			if (uniform.type !== gl.FLOAT_MAT4) continue;
+			const normalized = uniform.name.toLowerCase().replace(/\[\d*\]$/, '');
+			const isModel = MODEL_MATRIX_NAMES.has(normalized);
+			const isModelView = MODEL_VIEW_NAMES.has(normalized);
+			if (!isModel && !isModelView) continue;
+
+			try {
+				const location = gl.getUniformLocation(program, uniform.name);
+				if (!location) continue;
+				const value = gl.getUniform(program, location);
+				if (!value || value.length !== 16) continue;
+				// A modelView matrix places geometry in camera space, which is not
+				// what we want; only use it when nothing better is available.
+				return { matrix: Array.from(value), isModelView };
+			} catch { /* uniform not readable */ }
+		}
+		return null;
+	}
+
+	// ---------------------------------------------------------- draw capture
+
+	_capture({ mode, first, count, indexType, indexByteOffset, instanceCount }) {
+		if (!this.capturing) return;
+		if (this.draws.length >= (this.settings?.maxDrawCallsPerCapture ?? 20000)) return;
+
+		const gl = this.gl;
+
+		switch (mode) {
+			case PrimitiveMode.TRIANGLES:
+			case PrimitiveMode.TRIANGLE_STRIP:
+			case PrimitiveMode.TRIANGLE_FAN:
+				break;
+			default:
+				this.stats.skippedMode++;
+				log.trace('geometry', 'skipping non-triangle draw mode', mode);
+				return;
+		}
+
+		const program = gl.getParameter(gl.CURRENT_PROGRAM);
+		if (!program) return;
+
+		const info = this._getProgramInfo(program);
+		if (!info.attributes.length) return;
+
+		// --- indices ------------------------------------------------------
+		let indices = null;
+		let vertexFirst = first ?? 0;
+		let vertexCount = count ?? 0;
+
+		if (indexType !== undefined && indexType !== null) {
+			const indexBuffer = gl.getParameter(gl.ELEMENT_ARRAY_BUFFER_BINDING);
+			const indexData = this._readBuffer(indexBuffer);
+			if (!indexData) {
+				log.debug('geometry', 'indexed draw with unreadable element buffer');
+				return;
+			}
+			indices = extractIndices(indexData, indexType, indexByteOffset ?? 0, count);
+			if (!indices || !indices.length) return;
+			vertexFirst = 0;
+			vertexCount = maxIndex(indices) + 1;
+		}
+
+		if (vertexCount <= 0) return;
+
+		// --- vertex attributes --------------------------------------------
+		const attributes = {};
+		const instanceAttributes = [];
+		const dedupeParts = [mode, vertexFirst, vertexCount, indices ? indices.length : 0];
+
+		for (const attribute of info.attributes) {
+			const live = this.state.getAttribState(attribute.loc);
+			if (!live || !live.enabled || !live.buffer) continue;
+
+			if (live.divisor > 0) {
+				instanceAttributes.push({ attribute, live });
+				continue;
+			}
+
+			const buffer = this._readBuffer(live.buffer);
+			if (!buffer) continue;
+
+			const data = extractAttribute(buffer, live, vertexFirst, vertexCount);
+			if (!data) continue;
+
+			const { semantic, tier } = resolveSemantic(attribute.name, info.semantics, data, live);
+
+			if (!semantic) {
+				this.stats.unknownAttributes.add(attribute.name);
+				log.trace('geometry', `unidentified attribute "${attribute.name}" (${live.size} x type ${live.type})`);
+				continue;
+			}
+			if (attributes[semantic]) continue;
+
+			attributes[semantic] = data;
+			dedupeParts.push(`${semantic}:${attribute.loc}`);
+
+			if (tier > 1) {
+				log.trace('geometry', `"${attribute.name}" resolved to ${semantic} via tier ${tier}`);
+			}
+		}
+
+		if (!attributes[Semantic.POSITION]) {
+			this.stats.skippedNoPosition++;
+			return;
+		}
+
+		// --- material ------------------------------------------------------
+		let material = null;
+		if (this.settings?.captureTextures && this.collector) {
+			material = extractMaterial(gl, this.state, program, info.uniforms, this.collector);
+		}
+
+		// --- transform -----------------------------------------------------
+		let transform = null;
+		if (this.settings?.preserveTransforms) {
+			transform = this._readModelMatrix(program, info.uniforms);
+		}
+
+		// --- instancing ----------------------------------------------------
+		let instanceMatrices = null;
+		if (this.settings?.captureInstances && instanceCount > 1 && instanceAttributes.length) {
+			instanceMatrices = this._readInstanceTransforms(instanceAttributes, instanceCount);
+		}
+
+		this.stats.draws++;
+		this.draws.push({
+			mode,
+			attributes,
+			indices,
+			material,
+			transform,
+			instanceCount: instanceCount ?? 1,
+			instanceMatrices,
+			dedupeKey: this.settings?.dedupeMeshes ? dedupeParts.join('|') : null,
+		});
+	}
+
+	/**
+	 * Turn per-instance attributes into transforms. Engines almost always upload
+	 * either four vec4 columns of a mat4, or a bare vec3 translation.
+	 */
+	_readInstanceTransforms(instanceAttributes, instanceCount) {
+		const columns = instanceAttributes
+			.filter(({ live }) => live.size === 4)
+			.sort((a, b) => a.attribute.loc - b.attribute.loc);
+
+		if (columns.length >= 4) {
+			const parts = columns.slice(0, 4).map(({ live }) => {
+				const buffer = this._readBuffer(live.buffer);
+				return buffer ? extractAttribute(buffer, live, 0, instanceCount) : null;
+			});
+			if (parts.every(Boolean)) {
+				const matrices = [];
+				for (let i = 0; i < instanceCount; i++) {
+					const m = new Array(16);
+					for (let c = 0; c < 4; c++) {
+						for (let r = 0; r < 4; r++) m[c * 4 + r] = parts[c].array[i * 4 + r];
+					}
+					matrices.push(m);
+				}
+				log.debug('geometry', `expanded ${instanceCount} instance matrices`);
+				return matrices;
+			}
+		}
+
+		const translation = instanceAttributes.find(({ live }) => live.size === 3);
+		if (translation) {
+			const buffer = this._readBuffer(translation.live.buffer);
+			const data = buffer ? extractAttribute(buffer, translation.live, 0, instanceCount) : null;
+			if (data) {
+				const matrices = [];
+				for (let i = 0; i < instanceCount; i++) {
+					matrices.push([
+						1, 0, 0, 0,
+						0, 1, 0, 0,
+						0, 0, 1, 0,
+						data.array[i * 3], data.array[i * 3 + 1], data.array[i * 3 + 2], 1,
+					]);
+				}
+				log.debug('geometry', `expanded ${instanceCount} instance translations`);
+				return matrices;
+			}
+		}
+
+		log.debug('geometry', `instanced draw of ${instanceCount} with no recognisable transform attribute`);
+		return null;
+	}
+
+	// ----------------------------------------------------------------- hooks
+
+	_install() {
+		const gl = this.gl;
+		const state = this.state;
+		const self = this;
+
+		const installed = interceptAll(gl, {
+			// --- buffers
+			createBuffer: (ctx, args, original) => {
+				const buffer = original.apply(ctx, args);
+				state.noteBufferCreated();
+				return override(buffer);
+			},
+			bindBuffer: (_ctx, [target, buffer]) => { state.bindBuffer(target, buffer); },
+			bufferData: (_ctx, args) => { state.setBufferData(args[0], args[1]); },
+			bufferSubData: (_ctx, args) => { state.setBufferSubData(args[0], args[1], args[2]); },
+			deleteBuffer: (_ctx, [buffer]) => { state.deleteBuffer(buffer); },
+
+			// --- shaders and programs
+			shaderSource: (_ctx, [shader, source]) => { state.setShaderSource(shader, source); },
+			createShader: (ctx, args, original) => {
+				const shader = original.apply(ctx, args);
+				state.noteShaderType(shader, args[0]);
+				return override(shader);
+			},
+			linkProgram: (ctx, args, original) => {
+				const result = original.apply(ctx, args);
+				state.linkProgram(args[0]);
+				return override(result);
+			},
+
+			// --- textures
+			activeTexture: (_ctx, [unit]) => { state.setActiveTexture(unit - gl.TEXTURE0); },
+			bindTexture: (_ctx, [target, texture]) => { state.bindTexture(target, texture); },
+			texImage2D: (_ctx, args) => { self._noteTexImage(args); },
+			texSubImage2D: (_ctx, args) => { self._noteTexSubImage(args); },
+			texStorage2D: (_ctx, [target, levels, internalFormat, width, height]) => {
+				if (target === gl.TEXTURE_2D) {
+					state.noteTextureSize(width, height, { levels, internalFormat, immutable: true });
+				}
+			},
+			compressedTexImage2D: (_ctx, [target, level, internalFormat, width, height]) => {
+				if (target === gl.TEXTURE_2D && level === 0) {
+					state.noteTextureSize(width, height, { internalFormat, compressed: true });
+				}
+			},
+			copyTexImage2D: (_ctx, [target, level, internalFormat, , , width, height]) => {
+				if (target === gl.TEXTURE_2D && level === 0) {
+					state.noteTextureSize(width, height, { internalFormat });
+				}
+			},
+
+			// --- attribute state
+			vertexAttribPointer: (_ctx, [index, size, type, normalized, stride, offset]) => {
+				state.setAttribPointer(index, { size, type, normalized, stride, offset });
+			},
+			vertexAttribIPointer: (_ctx, [index, size, type, stride, offset]) => {
+				state.setAttribPointer(index, { size, type, normalized: false, stride, offset });
+			},
+			vertexAttribDivisor: (_ctx, [index, divisor]) => { state.setAttribDivisor(index, divisor); },
+			vertexAttribDivisorANGLE: (_ctx, [index, divisor]) => { state.setAttribDivisor(index, divisor); },
+
+			// --- draws
+			drawArrays: (_ctx, [mode, first, count]) => {
+				self._capture({ mode, first, count });
+			},
+			drawArraysInstanced: (_ctx, [mode, first, count, instanceCount]) => {
+				self._capture({ mode, first, count, instanceCount });
+			},
+			drawArraysInstancedANGLE: (_ctx, [mode, first, count, instanceCount]) => {
+				self._capture({ mode, first, count, instanceCount });
+			},
+			drawElements: (_ctx, [mode, count, type, offset]) => {
+				self._capture({ mode, count, indexType: type, indexByteOffset: offset });
+			},
+			drawElementsInstanced: (_ctx, [mode, count, type, offset, instanceCount]) => {
+				self._capture({ mode, count, indexType: type, indexByteOffset: offset, instanceCount });
+			},
+			drawElementsInstancedANGLE: (_ctx, [mode, count, type, offset, instanceCount]) => {
+				self._capture({ mode, count, indexType: type, indexByteOffset: offset, instanceCount });
+			},
+			drawRangeElements: (_ctx, [mode, , , count, type, offset]) => {
+				self._capture({ mode, count, indexType: type, indexByteOffset: offset });
+			},
+
+			// --- frame boundary fallback
+			clear: () => {
+				self.clearCount++;
+				if (self.settings?.frameBoundary === 'clear') self._clearBoundary();
+			},
+
+			viewport: (_ctx, [x, y, width, height]) => {
+				state.viewport = { x, y, width, height };
+			},
+		});
+
+		log.debug('hooks', `installed ${installed} hooks on ${isWebGL2Label(this.isWebGL2)} context`);
+	}
+
+	/** Legacy clear-driven boundary: arm on one clear, finish on the next. */
+	_clearBoundary() {
+		const minimum = this.settings?.minimumClears ?? 1;
+		if (this.capturing && this.draws.length > 0 && this.clearCount >= minimum) {
+			this.endFrame();
+			return;
+		}
+		if (this.armed) this.beginFrame();
+	}
+
+	_noteTexImage(args) {
+		const gl = this.gl;
+		if (args[0] !== gl.TEXTURE_2D) return;
+
+		// Long form: target, level, internalFormat, width, height, border, format, type, pixels
+		if (args.length >= 8 && typeof args[3] === 'number' && typeof args[4] === 'number') {
+			if (args[1] === 0) {
+				this.state.noteTextureSize(args[3], args[4], { internalFormat: args[2], format: args[6], type: args[7] });
+			}
+			return;
+		}
+
+		// Short form: target, level, internalFormat, format, type, source
+		const source = args[5];
+		if (!source || args[1] !== 0) return;
+		const width = source.width ?? source.videoWidth ?? source.naturalWidth ?? 0;
+		const height = source.height ?? source.videoHeight ?? source.naturalHeight ?? 0;
+		if (width && height) {
+			this.state.noteTextureSize(width, height, { internalFormat: args[2], format: args[3], type: args[4] });
+		}
+	}
+
+	_noteTexSubImage(args) {
+		const gl = this.gl;
+		if (args[0] !== gl.TEXTURE_2D || args[1] !== 0) return;
+
+		// target, level, xoffset, yoffset, width, height, format, type, pixels
+		if (args.length >= 8 && typeof args[4] === 'number' && typeof args[5] === 'number') {
+			this.state.noteTextureSize(args[2] + args[4], args[3] + args[5]);
+			return;
+		}
+		// target, level, xoffset, yoffset, format, type, source
+		const source = args[6];
+		if (!source) return;
+		const width = source.width ?? source.videoWidth ?? source.naturalWidth ?? 0;
+		const height = source.height ?? source.videoHeight ?? source.naturalHeight ?? 0;
+		if (width && height) this.state.noteTextureSize(args[2] + width, args[3] + height);
+	}
+
+	dispose() {
+		this.reader.dispose();
+		this.cancel();
+	}
+}
+
+function isWebGL2Label(isWebGL2) {
+	return isWebGL2 ? 'WebGL2' : 'WebGL1';
+}
+
+export { GLType };
