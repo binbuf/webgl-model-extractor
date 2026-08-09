@@ -14,6 +14,7 @@ import { Stage } from '../shared/protocol.js';
 import { log } from '../shared/log.js';
 import { getSettings, reportStatus, sendDiagnostics } from './runtime.js';
 import { activeRippers, rippers } from './gl/context.js';
+import { activeGPURippers, gpuRippers } from './gpu/context.js';
 import { encodePNG } from './gl/textures.js';
 import { exportGLB } from '../exporters/glb.js';
 import { exportOBJ } from '../exporters/obj.js';
@@ -52,11 +53,13 @@ export class CaptureController {
 
 		const settings = getSettings();
 		const live = activeRippers();
+		const liveGPU = activeGPURippers();
+		const total = live.length + liveGPU.length;
 
-		if (!live.length) {
-			const message = rippers.length
-				? 'This frame had a WebGL context but it has been lost.'
-				: 'No WebGL context in this frame. If the 3D view is inside an iframe, the capture must be triggered there.';
+		if (!total) {
+			const message = (rippers.length || gpuRippers.length)
+				? 'This frame had a graphics context but it has been lost.'
+				: 'No WebGL or WebGPU context in this frame. If the 3D view is inside an iframe, the capture must be triggered there.';
 			log.warn('capture', message);
 			this.setStage(Stage.FAILED, { message, reason: 'no-context' });
 			return;
@@ -65,13 +68,19 @@ export class CaptureController {
 		this.busy = true;
 		this.cancelled = false;
 		this.pendingResults = [];
-		this.expecting = live.length;
+		this.expecting = total;
 
 		for (const ripper of live) ripper.arm(settings);
+		for (const ripper of liveGPU) ripper.arm(settings);
+
+		const kinds = [
+			live.length ? `${live.length} WebGL` : null,
+			liveGPU.length ? `${liveGPU.length} WebGPU` : null,
+		].filter(Boolean).join(', ');
 
 		this.setStage(Stage.ARMED, {
-			message: `Armed on ${live.length} context${live.length === 1 ? '' : 's'}`,
-			contexts: live.length,
+			message: `Armed on ${kinds} context${total === 1 ? '' : 's'}`,
+			contexts: total,
 		});
 
 		this._installFrameHook();
@@ -82,6 +91,7 @@ export class CaptureController {
 		if (!this.busy) return;
 		this.cancelled = true;
 		for (const ripper of rippers) ripper.cancel();
+		for (const ripper of gpuRippers) ripper.cancel();
 		this._clearFallback();
 		this.busy = false;
 		this.setStage(Stage.CANCELLED, { message: 'Capture cancelled' });
@@ -127,6 +137,7 @@ export class CaptureController {
 
 	_beginFrame() {
 		for (const ripper of activeRippers()) ripper.beginFrame();
+		for (const ripper of activeGPURippers()) ripper.beginFrame();
 		this.setStage(Stage.CAPTURING, { message: 'Recording draw calls' });
 	}
 
@@ -134,18 +145,32 @@ export class CaptureController {
 		if (!this.busy || this.cancelled) return;
 		this._clearFallback();
 
+		// WebGL readback is synchronous; WebGPU has to submit a copy and await a
+		// buffer map, so the two paths are collected differently.
 		const results = [];
 		for (const ripper of activeRippers()) {
 			const result = ripper.endFrame();
 			if (result) results.push(result);
 		}
 
-		if (!results.length) return;
-		this._finish(results).catch(error => {
-			log.error('capture', 'capture failed:', error);
-			this.busy = false;
-			this.setStage(Stage.FAILED, { message: String(error?.message ?? error) });
-		});
+		const gpuPending = activeGPURippers()
+			.filter(ripper => ripper.capturing)
+			.map(ripper => ripper.endFrame());
+
+		if (!results.length && !gpuPending.length) return;
+
+		const collect = gpuPending.length
+			? (this.setStage(Stage.READING_BUFFERS, { message: 'Reading GPU buffers' }),
+				Promise.all(gpuPending).then(gpuResults => results.concat(gpuResults.filter(Boolean))))
+			: Promise.resolve(results);
+
+		collect
+			.then(all => this._finish(all))
+			.catch(error => {
+				log.error('capture', 'capture failed:', error);
+				this.busy = false;
+				this.setStage(Stage.FAILED, { message: String(error?.message ?? error) });
+			});
 	}
 
 	/** If the page never schedules an animation frame, say so rather than hanging. */
@@ -156,12 +181,14 @@ export class CaptureController {
 		this._fallbackTimer = setTimeout(() => {
 			if (!this.busy || this.cancelled) return;
 
-			const anyCapturing = activeRippers().some(r => r.capturing);
+			const anyCapturing = activeRippers().some(r => r.capturing)
+				|| activeGPURippers().some(r => r.capturing);
 			if (anyCapturing) return;
 
 			const message = 'The page has not drawn a frame since the capture was triggered. Interact with the scene (orbit or move the camera) and try again.';
 			log.warn('capture', message);
 			for (const ripper of rippers) ripper.cancel();
+			for (const ripper of gpuRippers) ripper.cancel();
 			this.busy = false;
 			this.setStage(Stage.FAILED, { message, reason: 'no-frame' });
 		}, RAF_TIMEOUT_MS);
@@ -249,13 +276,24 @@ export class CaptureController {
 					}
 				}
 
+				let skinIndex = null;
+				if (draw.skin?.matrices?.length) {
+					skinIndex = scene.addSkin({
+						name: `skin_${scene.skins.length}`,
+						matrices: draw.skin.matrices,
+					});
+				}
+
 				const meshIndex = scene.addMesh({
 					name: `mesh_${scene.meshes.length}`,
 					attributes: draw.attributes,
 					indices: draw.indices,
 					mode: draw.mode,
 					material: materialIndex,
-					dedupeKey: draw.dedupeKey,
+					skin: skinIndex,
+					// A skinned mesh's pose is part of its identity, so two draws
+					// sharing geometry but not a pose must not be merged.
+					dedupeKey: draw.dedupeKey && skinIndex === null ? draw.dedupeKey : null,
 				});
 
 				if (draw.instanceMatrices?.length) {

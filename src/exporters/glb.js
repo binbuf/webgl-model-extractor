@@ -37,7 +37,7 @@ const COMPONENT_SIZE = {
 	[ComponentType.FLOAT]: 4,
 };
 
-const TYPE_NAME = { 1: 'SCALAR', 2: 'VEC2', 3: 'VEC3', 4: 'VEC4' };
+const TYPE_NAME = { 1: 'SCALAR', 2: 'VEC2', 3: 'VEC3', 4: 'VEC4', 16: 'MAT4' };
 
 /** Required shape per semantic: [components, componentType, normalized]. */
 const ATTRIBUTE_SPEC = {
@@ -318,6 +318,60 @@ export function exportGLB(scene, { basename = 'rip', generator = 'WebGL Ripper' 
 
 		json.nodes.push(entry);
 		json.scenes[0].nodes.push(json.nodes.length - 1);
+	}
+
+	// ------------------------------------------------------------- skins
+	//
+	// Engines upload skinning matrices that already fold in each bone's inverse
+	// bind matrix, so a joint node carrying that matrix with an identity IBM
+	// reproduces the captured pose exactly while keeping the rig posable.
+	if (scene.skins.length) {
+		json.skins = [];
+
+		scene.skins.forEach((skin, skinIndex) => {
+			if (!skin.matrices.length) return;
+
+			const jointNodes = skin.matrices.map((matrix, jointIndex) => {
+				const entry = { name: `${skin.name}_joint_${jointIndex}` };
+				const usable = Array.isArray(matrix) && matrix.length === 16 && matrix.every(Number.isFinite);
+				if (usable) entry.matrix = matrix;
+				json.nodes.push(entry);
+				const nodeIndex = json.nodes.length - 1;
+				json.scenes[0].nodes.push(nodeIndex);
+				return nodeIndex;
+			});
+
+			const inverseBind = new Float32Array(skin.matrices.length * 16);
+			for (let i = 0; i < skin.matrices.length; i++) {
+				for (let c = 0; c < 16; c++) inverseBind[i * 16 + c] = c % 5 === 0 ? 1 : 0;
+			}
+
+			const viewIndex = bin.addView(inverseBind);
+			const accessorIndex = addAccessor({
+				bufferView: viewIndex,
+				componentType: ComponentType.FLOAT,
+				count: skin.matrices.length,
+				type: 'MAT4',
+			});
+
+			json.skins.push({
+				name: skin.name,
+				joints: jointNodes,
+				inverseBindMatrices: accessorIndex,
+			});
+
+			// Attach the skin to every node whose mesh declares it.
+			scene.meshes.forEach((mesh, meshSourceIndex) => {
+				if (mesh.skin !== skinIndex) return;
+				const targetMesh = meshIndexMap.get(meshSourceIndex);
+				if (targetMesh === undefined) return;
+				for (const node of json.nodes) {
+					if (node.mesh === targetMesh) node.skin = json.skins.length - 1;
+				}
+			});
+		});
+
+		if (!json.skins.length) delete json.skins;
 	}
 
 	// Nothing survived; emit a valid but empty document rather than a broken one.

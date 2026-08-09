@@ -14,6 +14,7 @@ import { TextureReader } from './textures.js';
 import { TextureCollector, extractMaterial } from './materials.js';
 import { extractAttribute, extractIndices, maxIndex, GLType } from './geometry.js';
 import { analyzeShaders, resolveSemantic } from './semantics.js';
+import { readBoneMatrices, compactSkin } from './skinning.js';
 
 /** Uniform names that carry an object's world transform, by engine convention. */
 const MODEL_MATRIX_NAMES = new Set([
@@ -279,6 +280,23 @@ export class GLRipper {
 			transform = this._readModelMatrix(program, info.uniforms);
 		}
 
+		// --- skinning ------------------------------------------------------
+		let skin = null;
+		if (this.settings?.captureSkinning && attributes[Semantic.JOINTS_0]) {
+			const bones = readBoneMatrices(gl, program, info.uniforms);
+			if (bones) {
+				const compacted = compactSkin(bones.matrices, attributes[Semantic.JOINTS_0]);
+				if (compacted) {
+					// Rewrite joint indices to match the compacted joint list.
+					attributes[Semantic.JOINTS_0] = {
+						array: compacted.remapped,
+						components: attributes[Semantic.JOINTS_0].components,
+					};
+					skin = { matrices: compacted.matrices, uniform: bones.uniform };
+				}
+			}
+		}
+
 		// --- instancing ----------------------------------------------------
 		let instanceMatrices = null;
 		if (this.settings?.captureInstances && instanceCount > 1 && instanceAttributes.length) {
@@ -292,6 +310,7 @@ export class GLRipper {
 			indices,
 			material,
 			transform,
+			skin,
 			instanceCount: instanceCount ?? 1,
 			instanceMatrices,
 			dedupeKey: this.settings?.dedupeMeshes ? dedupeParts.join('|') : null,

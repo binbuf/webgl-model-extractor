@@ -14,6 +14,9 @@ import { exportOBJ } from '../src/exporters/obj.js';
 import { crc32 } from '../src/exporters/zip.js';
 import { extractAttribute, extractIndices, decodeHalf, GLType } from '../src/main/gl/geometry.js';
 import { analyzeShaders, resolveSemantic, inferFromData } from '../src/main/gl/semantics.js';
+import { compactSkin, looksLikeBoneMatrixUniform } from '../src/main/gl/skinning.js';
+import { decodeVertexAttribute, describeFormat, topologyToMode } from '../src/main/gpu/formats.js';
+import { analyzeWGSL, semanticFromFormat } from '../src/main/gpu/wgsl.js';
 import { coerce, DEFAULTS } from '../src/shared/settings.js';
 
 // A unit cube, so every assertion has a known-correct answer.
@@ -197,6 +200,75 @@ test('GLB: out-of-range indices are dropped', () => {
 	assert.equal(indices.count, 3, 'the triangle containing the bad index must be dropped');
 });
 
+test('GLB: a skin emits joint nodes and identity inverse bind matrices', () => {
+	const scene = new Scene();
+	const skin = scene.addSkin({
+		name: 'rig',
+		// Two bones: identity, and a translation by (5, 0, 0).
+		matrices: [
+			[1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+			[1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 5, 0, 0, 1],
+		],
+	});
+	const mesh = scene.addMesh({
+		attributes: {
+			[Semantic.POSITION]: { array: new Float32Array(9), components: 3 },
+			[Semantic.JOINTS_0]: { array: new Uint16Array([0, 1, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0]), components: 4 },
+			[Semantic.WEIGHTS_0]: { array: new Float32Array(12).fill(0.25), components: 4 },
+		},
+		mode: PrimitiveMode.TRIANGLES,
+		skin,
+	});
+	scene.addNode({ name: 'character', mesh });
+
+	const { files } = exportGLB(scene);
+	const bytes = files[0].data;
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+	const jsonLength = view.getUint32(12, true);
+	const json = JSON.parse(new TextDecoder().decode(bytes.subarray(20, 20 + jsonLength)));
+
+	assert.equal(json.skins.length, 1);
+	assert.equal(json.skins[0].joints.length, 2, 'one joint node per bone');
+
+	// The mesh node must reference the skin.
+	const meshNode = json.nodes.find(n => n.mesh !== undefined);
+	assert.equal(meshNode.skin, 0);
+
+	// The second joint must carry the bone's transform.
+	const secondJoint = json.nodes[json.skins[0].joints[1]];
+	assert.deepEqual(secondJoint.matrix.slice(12, 15), [5, 0, 0]);
+
+	// Inverse bind matrices are identity, since the uploaded bone matrices
+	// already fold them in.
+	const ibm = json.accessors[json.skins[0].inverseBindMatrices];
+	assert.equal(ibm.type, 'MAT4');
+	assert.equal(ibm.count, 2);
+});
+
+test('skinning: compactSkin drops unused joints and remaps indices', () => {
+	// Ten declared bones, but the mesh only touches 3 and 7.
+	const bones = Array.from({ length: 10 }, (_, i) => [
+		1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, i, 0, 0, 1,
+	]);
+	const joints = { array: new Float32Array([3, 7, 3, 3]), components: 4 };
+
+	const result = compactSkin(bones, joints);
+	assert.equal(result.matrices.length, 2, 'only referenced joints survive');
+	assert.deepEqual(Array.from(result.remapped), [0, 1, 0, 0]);
+	assert.equal(result.matrices[0][12], 3, 'compact joint 0 is original bone 3');
+	assert.equal(result.matrices[1][12], 7, 'compact joint 1 is original bone 7');
+});
+
+test('skinning: out-of-range joint indices do not produce invalid output', () => {
+	const bones = [[1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]];
+	const joints = { array: new Float32Array([0, 99, 0, 0]), components: 4 };
+
+	const result = compactSkin(bones, joints);
+	for (const index of result.remapped) {
+		assert.ok(index < result.matrices.length, 'every index must address a real joint');
+	}
+});
+
 // ---------------------------------------------------------------- OBJ writer
 
 test('OBJ: emits the expected vertex and face counts', () => {
@@ -373,6 +445,120 @@ test('semantics: tier order prefers shader analysis over the name table', () => 
 	const nameOnly = resolveSemantic('aVertexNormal', new Map(), null, {});
 	assert.equal(nameOnly.semantic, Semantic.NORMAL);
 	assert.equal(nameOnly.tier, 3);
+});
+
+// -------------------------------------------------------------------- WebGPU
+
+test('webgpu: decodes an interleaved vertex buffer from its declared layout', () => {
+	// position float32x3 at offset 0, uv float32x2 at offset 12, stride 20.
+	const source = new Float32Array([
+		1, 2, 3, 0.25, 0.5,
+		4, 5, 6, 0.75, 1.0,
+	]);
+
+	const positions = decodeVertexAttribute(
+		source.buffer, { format: 'float32x3', offset: 0, shaderLocation: 0 }, 20, 0, 2
+	);
+	assert.deepEqual(Array.from(positions.array), [1, 2, 3, 4, 5, 6]);
+
+	const uvs = decodeVertexAttribute(
+		source.buffer, { format: 'float32x2', offset: 12, shaderLocation: 1 }, 20, 0, 2
+	);
+	assert.deepEqual(Array.from(uvs.array), [0.25, 0.5, 0.75, 1]);
+});
+
+test('webgpu: un-normalizes unorm8x4 colors', () => {
+	const source = new Uint8Array([0, 128, 255, 255]);
+	const result = decodeVertexAttribute(
+		source.buffer, { format: 'unorm8x4', offset: 0, shaderLocation: 0 }, 4, 0, 1
+	);
+	assert.equal(result.array[0], 0);
+	assert.ok(Math.abs(result.array[1] - 128 / 255) < 1e-6);
+	assert.equal(result.array[2], 1);
+});
+
+test('webgpu: format table reports component counts and sizes', () => {
+	assert.deepEqual(
+		{ ...describeFormat('float32x3'), read: undefined, name: undefined },
+		{ components: 3, bytes: 12, read: undefined, name: undefined }
+	);
+	assert.equal(describeFormat('uint16x4').bytes, 8);
+	assert.equal(describeFormat('not-a-format'), null);
+});
+
+test('webgpu: topology maps onto the IR primitive modes', () => {
+	assert.equal(topologyToMode('triangle-list'), PrimitiveMode.TRIANGLES);
+	assert.equal(topologyToMode('triangle-strip'), PrimitiveMode.TRIANGLE_STRIP);
+	assert.equal(topologyToMode('line-list'), PrimitiveMode.LINES);
+});
+
+test('webgpu: WGSL analysis finds the position location through a struct', () => {
+	const code = `
+		struct VertexInput {
+			@location(0) p: vec3<f32>,
+			@location(1) t: vec2<f32>,
+			@location(2) n: vec3<f32>,
+		};
+		struct VertexOutput {
+			@builtin(position) clip: vec4<f32>,
+			@location(0) uv: vec2<f32>,
+		};
+		@group(0) @binding(0) var<uniform> mvp: mat4x4<f32>;
+
+		@vertex
+		fn vs_main(input: VertexInput) -> VertexOutput {
+			var out: VertexOutput;
+			out.uv = input.t;
+			out.clip = mvp * vec4<f32>(input.p, 1.0);
+			return out;
+		}`;
+
+	const map = analyzeWGSL(code, 'vs_main');
+	assert.equal(map.get(0), Semantic.POSITION, 'location 0 feeds the position builtin');
+
+	// The output struct also declares @location(0), for uv. Input and output
+	// locations are separate namespaces and must not be conflated.
+	assert.notEqual(map.get(0), Semantic.TEXCOORD_0);
+
+	// `t` and `n` are unidentifiable from the shader alone — no dataflow reaches
+	// a sampler, and the names carry no meaning. The ripper falls back to the
+	// declared vertex format for those, which is the honest division of labour.
+	assert.equal(map.get(2), undefined);
+	assert.equal(semanticFromFormat('float32x3', 2), Semantic.NORMAL);
+	assert.equal(semanticFromFormat('float32x2', 1), Semantic.TEXCOORD_0);
+});
+
+test('webgpu: WGSL analysis resolves conventional names when dataflow cannot', () => {
+	const code = `
+		struct VSIn {
+			@location(0) position: vec3<f32>,
+			@location(1) normal: vec3<f32>,
+			@location(2) texcoord: vec2<f32>,
+			@location(3) joints: vec4<u32>,
+			@location(4) weights: vec4<f32>,
+		};
+		@vertex
+		fn main(v: VSIn) -> @builtin(position) vec4<f32> {
+			return vec4<f32>(v.position, 1.0);
+		}`;
+
+	const map = analyzeWGSL(code, 'main');
+	assert.equal(map.get(0), Semantic.POSITION);
+	assert.equal(map.get(1), Semantic.NORMAL);
+	assert.equal(map.get(2), Semantic.TEXCOORD_0);
+	assert.equal(map.get(3), Semantic.JOINTS_0);
+	assert.equal(map.get(4), Semantic.WEIGHTS_0);
+});
+
+test('webgpu: WGSL analysis handles inline location parameters', () => {
+	const code = `
+		@vertex
+		fn main(@location(3) a: vec3<f32>, @location(4) b: vec2<f32>) -> @builtin(position) vec4<f32> {
+			return vec4<f32>(a, 1.0);
+		}`;
+
+	const map = analyzeWGSL(code, 'main');
+	assert.equal(map.get(3), Semantic.POSITION, 'the returned expression identifies the position');
 });
 
 // ------------------------------------------------------------------- settings

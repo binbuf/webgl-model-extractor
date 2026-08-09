@@ -131,6 +131,21 @@ export class Scene {
 		return index;
 	}
 
+	/**
+	 * @param {object} skin { name, matrices: number[][] } — one skinning matrix
+	 *   per joint, already combining the bone's world transform with its inverse
+	 *   bind matrix (which is what engines upload to the shader).
+	 * @returns {number} skin index
+	 */
+	addSkin(skin) {
+		const index = this.skins.length;
+		this.skins.push({
+			name: skin.name ?? `skin_${index}`,
+			matrices: skin.matrices ?? [],
+		});
+		return index;
+	}
+
 	/** @returns {number} node index */
 	addNode(node) {
 		const index = this.nodes.length;

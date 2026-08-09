@@ -9,6 +9,7 @@ import { log } from '../shared/log.js';
 import { Stage } from '../shared/protocol.js';
 import { getSettings, onSettingsChanged, onTrigger, onCancel, reportStatus } from './runtime.js';
 import { installContextHook, rippers } from './gl/context.js';
+import { installWebGPUHook, gpuRippers } from './gpu/context.js';
 import { CaptureController } from './capture.js';
 import { Overlay } from './overlay.js';
 
@@ -18,7 +19,8 @@ log.info('hooks', `WebGL Ripper ${typeof __VERSION__ === 'string' ? __VERSION__ 
 const overlay = new Overlay({
 	onCancel: () => controller.cancel(),
 	onCopyDiagnostics: () => log.dump({
-		contexts: rippers.length,
+		webglContexts: rippers.length,
+		webgpuDevices: gpuRippers.length,
 		settings: getSettings(),
 	}),
 });
@@ -36,6 +38,11 @@ onSettingsChanged(settings => {
 installContextHook({
 	onFrameCaptured: () => {},
 });
+
+// WebGPU resource usage is immutable after creation, so the hook must be in
+// place before the page creates its first buffer — hence installing here at
+// document_start rather than lazily on first capture.
+installWebGPUHook();
 
 // ------------------------------------------------------------------ triggers
 
@@ -79,6 +86,7 @@ Object.defineProperty(window, '__webglRipper', {
 	value: {
 		get version() { return typeof __VERSION__ === 'string' ? __VERSION__ : 'dev'; },
 		get contexts() { return rippers.length; },
+		get gpuDevices() { return gpuRippers.length; },
 		get settings() { return getSettings(); },
 		capture: () => controller.trigger(),
 		cancel: () => controller.cancel(),
