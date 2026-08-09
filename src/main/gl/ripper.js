@@ -13,7 +13,7 @@ import { GLState } from './state.js';
 import { TextureReader } from './textures.js';
 import { TextureCollector, extractMaterial } from './materials.js';
 import { extractAttribute, extractIndices, maxIndex, GLType } from './geometry.js';
-import { analyzeShaders, resolveSemantic } from './semantics.js';
+import { analyzeShaders, resolveSemantic, findPositionDecode } from './semantics.js';
 import { readBoneMatrices, compactSkin } from './skinning.js';
 
 /** Uniform names that carry an object's world transform, by engine convention. */
@@ -64,7 +64,7 @@ export class GLRipper {
 		this.captureMs = 0;
 		this.stats = {
 			draws: 0, skippedNoPosition: 0, skippedMode: 0, skippedScreenSpace: 0,
-			skippedImplausible: 0, unknownAttributes: new Set(),
+			skippedImplausible: 0, decodedDraws: 0, unknownAttributes: new Set(),
 		};
 
 		this._install();
@@ -99,7 +99,7 @@ export class GLRipper {
 		this.state.attribSlowPath = 0;
 		this.stats = {
 			draws: 0, skippedNoPosition: 0, skippedMode: 0, skippedScreenSpace: 0,
-			skippedImplausible: 0, unknownAttributes: new Set(),
+			skippedImplausible: 0, decodedDraws: 0, unknownAttributes: new Set(),
 		};
 		log.info('capture', 'frame capture started');
 	}
@@ -175,15 +175,70 @@ export class GLRipper {
 		const sources = this.state.getProgramSources(program);
 		const semantics = analyzeShaders(sources);
 
+		// Quantized meshes are reconstructed in the shader as scale * v + offset.
+		// Find those uniforms so the exported positions are decoded rather than
+		// left in their packed integer space.
+		const vectorUniforms = new Set(
+			uniforms.filter(u => u.type === gl.FLOAT_VEC3 || u.type === gl.FLOAT_VEC4)
+				.map(u => u.name.replace(/\[\d*\]$/, ''))
+		);
+		const decodeNames = findPositionDecode(sources?.vertex, vectorUniforms);
+		let decode = null;
+		if (decodeNames) {
+			try {
+				decode = {
+					scale: gl.getUniformLocation(program, decodeNames.scale),
+					offset: gl.getUniformLocation(program, decodeNames.offset),
+					names: decodeNames,
+				};
+				log.info('geometry', `position decode found: value * ${decodeNames.scale} + ${decodeNames.offset}`);
+			} catch (error) {
+				log.debug('geometry', 'could not locate decode uniforms:', error);
+			}
+		}
+
 		if (semantics.size) {
 			log.debug('geometry', 'shader analysis identified:', Object.fromEntries(semantics));
 		} else if (sources?.vertex) {
 			log.debug('geometry', 'shader analysis found nothing; falling back to heuristics');
 		}
 
-		info = { attributes, uniforms, semantics };
+		info = { attributes, uniforms, semantics, decode };
 		this.programInfo.set(program, info);
 		return info;
+	}
+
+	/**
+	 * Expand quantized positions in place: value * scale + offset.
+	 *
+	 * Only the first three components are touched; a packed position is often
+	 * stored as four normalized shorts whose w carries no spatial meaning.
+	 */
+	_applyPositionDecode(program, decode, position) {
+		const gl = this.gl;
+		let scale;
+		let offset;
+
+		try {
+			scale = decode.scale ? gl.getUniform(program, decode.scale) : null;
+			offset = decode.offset ? gl.getUniform(program, decode.offset) : null;
+		} catch (error) {
+			log.debug('geometry', 'could not read decode uniforms:', error);
+			return;
+		}
+
+		if (!scale || !offset || scale.length < 3 || offset.length < 3) return;
+
+		const array = position.array;
+		const stride = position.components || 3;
+		for (let i = 0; i + 2 < array.length; i += stride) {
+			array[i] = array[i] * scale[0] + offset[0];
+			array[i + 1] = array[i + 1] * scale[1] + offset[1];
+			array[i + 2] = array[i + 2] * scale[2] + offset[2];
+		}
+
+		this.stats.decodedDraws++;
+		log.trace('geometry', `decoded positions with scale ${Array.from(scale).slice(0, 3)} offset ${Array.from(offset).slice(0, 3)}`);
 	}
 
 	/** Look for a world-transform uniform to use as the node matrix. */
@@ -351,6 +406,14 @@ export class GLRipper {
 			this.stats.skippedScreenSpace++;
 			log.trace('geometry', `skipping a screen-space pass (${position.components}-component position)`);
 			return;
+		}
+
+		// --- quantization decode --------------------------------------------
+		// The shader reconstructs packed positions as value * scale + offset.
+		// The uniforms change per mesh, so they are read per draw rather than
+		// cached with the program.
+		if (info.decode) {
+			this._applyPositionDecode(program, info.decode, position);
 		}
 
 		// --- material ------------------------------------------------------

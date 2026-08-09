@@ -356,3 +356,64 @@ export function resolveSemantic(name, shaderMap, data, attrib) {
 }
 
 export { byName as semanticFromName };
+
+// ------------------------------------------------------- quantization decode
+
+/**
+ * Find the scale/offset uniforms that expand a quantized position.
+ *
+ * Compressed meshes store positions as normalized integers and reconstruct them
+ * in the vertex shader as `position * scale + offset`. Exporting the attribute
+ * as read gives pre-decode values — a blob crammed into the unit cube rather
+ * than a model.
+ *
+ * This matches the multiply-add itself rather than any engine's uniform names,
+ * so it works wherever the pattern holds. The decode is frequently wrapped in a
+ * helper function, meaning the multiplied operand is a parameter rather than the
+ * attribute; requiring both operands to be declared uniforms is what keeps that
+ * general without matching unrelated arithmetic.
+ *
+ * @param {string} vertexSource
+ * @param {Set<string>} vectorUniforms names of vec3/vec4 uniforms
+ * @returns {{scale: string, offset: string}|null}
+ */
+export function findPositionDecode(vertexSource, vectorUniforms) {
+	if (!vertexSource || !vectorUniforms?.size) return null;
+
+	try {
+		const source = stripComments(vertexSource);
+		const pattern = /([A-Za-z_]\w*)(?:\.[xyzw]+)?\s*\*\s*([A-Za-z_]\w*)(?:\.[xyzw]+)?\s*\+\s*([A-Za-z_]\w*)(?:\.[xyzw]+)?/g;
+
+		const candidates = [];
+		let match;
+		while ((match = pattern.exec(source))) {
+			const [, left, right, addend] = match;
+			if (!vectorUniforms.has(addend)) continue;
+
+			// Either operand may carry the scale: `v * uScale` or `uScale * v`.
+			if (vectorUniforms.has(right) && !vectorUniforms.has(left)) {
+				candidates.push({ scale: right, offset: addend, operand: left });
+			} else if (vectorUniforms.has(left) && !vectorUniforms.has(right)) {
+				candidates.push({ scale: left, offset: addend, operand: right });
+			}
+		}
+
+		if (!candidates.length) return null;
+
+		// Deduplicate: the same decode often appears in several expressions.
+		const unique = new Map();
+		for (const candidate of candidates) {
+			unique.set(`${candidate.scale}|${candidate.offset}`, candidate);
+		}
+
+		const list = [...unique.values()];
+		if (list.length > 1) {
+			log.debug('geometry', `several decode candidates found, using the first: ${list.map(c => `${c.scale}/${c.offset}`).join(', ')}`);
+		}
+
+		return { scale: list[0].scale, offset: list[0].offset };
+	} catch (error) {
+		log.debug('geometry', 'decode detection failed:', error);
+		return null;
+	}
+}

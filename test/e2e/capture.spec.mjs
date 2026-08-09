@@ -407,6 +407,47 @@ test('post-processing passes are not captured as geometry', async () => {
 	await page.close();
 });
 
+test('quantized positions are decoded, not exported packed', async () => {
+	// Compressed meshes store positions as normalized integers and rebuild them
+	// in the shader as value * scale + offset. Exported without that decode, the
+	// model collapses into the unit cube — which is what made a real capture
+	// unintelligible despite containing a quarter of a million vertices.
+	const page = await context.newPage();
+	await page.goto('/quantized.html');
+	await page.waitForFunction(() => window.FRAMES > 2);
+
+	const expected = await page.evaluate(() => window.EXPECTED);
+	const file = await captureScene(page);
+	const { json, bin } = parseGLB(file.data);
+
+	expect(json.meshes).toHaveLength(1);
+	const primitive = json.meshes[0].primitives[0];
+	const accessor = json.accessors[primitive.attributes.POSITION];
+
+	expect(accessor.count).toBe(expected.vertexCount);
+
+	// Packed, this would span 0..1. Decoded, it spans the real model extent.
+	for (let axis = 0; axis < 3; axis++) {
+		expect(
+			Math.abs(accessor.min[axis] - expected.decodedMin[axis]),
+			`min[${axis}] should be ${expected.decodedMin[axis]}, got ${accessor.min[axis]}`
+		).toBeLessThan(0.01);
+		expect(
+			Math.abs(accessor.max[axis] - expected.decodedMax[axis]),
+			`max[${axis}] should be ${expected.decodedMax[axis]}, got ${accessor.max[axis]}`
+		).toBeLessThan(0.01);
+	}
+
+	// A packed export would fit inside a unit cube; a decoded one cannot.
+	const extent = accessor.max.map((v, i) => v - accessor.min[i]);
+	expect(Math.max(...extent), 'decoded geometry must not fit in the unit cube').toBeGreaterThan(5);
+
+	const positions = readAccessor(json, bin, primitive.attributes.POSITION);
+	expect(Math.abs(positions[0] - expected.decodedMin[0])).toBeLessThan(0.01);
+
+	await page.close();
+});
+
 test('an on-demand viewer stays armed while idle and fires once it draws', async () => {
 	// This is the Sketchfab shape: the viewer renders one frame and then stops
 	// until you touch it. Arming must persist across idle frames rather than
