@@ -26,12 +26,13 @@ const MODEL_MATRIX_NAMES = new Set([
 const MODEL_VIEW_NAMES = new Set(['modelviewmatrix', 'umodelviewmatrix', 'mvmatrix', 'modelview']);
 
 export class GLRipper {
-	constructor(gl, isWebGL2, { onFrameCaptured } = {}) {
+	constructor(gl, isWebGL2, { onFrameCaptured, onDrawWhileArmed } = {}) {
 		this.gl = gl;
 		this.isWebGL2 = isWebGL2;
 		this.state = new GLState(gl, isWebGL2);
 		this.reader = new TextureReader(gl, isWebGL2);
 		this.onFrameCaptured = onFrameCaptured ?? (() => {});
+		this.onDrawWhileArmed = onDrawWhileArmed ?? (() => {});
 
 		this.enabled = true;
 		this.armed = false;
@@ -184,7 +185,14 @@ export class GLRipper {
 	// ---------------------------------------------------------- draw capture
 
 	_capture({ mode, first, count, indexType, indexByteOffset, instanceCount }) {
-		if (!this.capturing) return;
+		if (!this.capturing) {
+			// A draw arriving while armed means the page is rendering by some
+			// route our frame hook did not see. Open the frame here so this draw
+			// is still captured rather than waiting for a callback that may never
+			// route through us.
+			if (this.armed) this.onDrawWhileArmed();
+			if (!this.capturing) return;
+		}
 		if (this.draws.length >= (this.settings?.maxDrawCallsPerCapture ?? 20000)) return;
 
 		const gl = this.gl;

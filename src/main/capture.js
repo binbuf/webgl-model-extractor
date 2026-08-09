@@ -20,8 +20,12 @@ import { exportGLB } from '../exporters/glb.js';
 import { exportOBJ } from '../exporters/obj.js';
 import { deliver, buildBasename, formatBytes } from './download.js';
 
-/** How long to wait for an animation frame before falling back. */
-const RAF_TIMEOUT_MS = 1500;
+/** When to start telling the user the page looks idle. */
+const IDLE_HINT_MS = 1500;
+
+/** When to give up entirely. Generous, because arming and *then* orbiting is
+ *  the documented workflow for viewers that only render on interaction. */
+const ARM_TIMEOUT_MS = 30_000;
 
 export class CaptureController {
 	constructor({ onStage } = {}) {
@@ -31,7 +35,14 @@ export class CaptureController {
 		this.expecting = 0;
 		this.onStage = onStage ?? (() => {});
 		this.frameHookInstalled = false;
-		this._fallbackTimer = null;
+		this._idleHintTimer = null;
+		this._armTimer = null;
+
+		/** Animation frames observed since load, for diagnostics. */
+		this.framesObserved = 0;
+		/** Frames observed at the moment of arming, to tell idle from hook failure. */
+		this._framesAtArm = 0;
+		this._drawBoundaryScheduled = false;
 	}
 
 	// ------------------------------------------------------------- reporting
@@ -83,7 +94,6 @@ export class CaptureController {
 			contexts: total,
 		});
 
-		this._installFrameHook();
 		this._armFallback(settings);
 	}
 
@@ -100,23 +110,33 @@ export class CaptureController {
 	// --------------------------------------------------------- frame driver
 
 	/**
-	 * Delimit frames with requestAnimationFrame. Driving capture off gl.clear
-	 * (as the original did) never fires on a viewer that renders once and idles,
-	 * which is a large fraction of real model-viewer pages.
+	 * Delimit frames with requestAnimationFrame.
+	 *
+	 * This MUST be installed at document_start, not lazily on first capture.
+	 * Engines routinely cache the function at module init
+	 * (`var raf = window.requestAnimationFrame || window.webkitRequestAnimationFrame`),
+	 * so a hook installed later is simply never seen and the capture waits
+	 * forever on a callback that will never route through it. Same reasoning as
+	 * the getContext and WebGPU descriptor hooks: get in before page code runs.
 	 */
-	_installFrameHook() {
+	installFrameHook() {
 		if (this.frameHookInstalled) return;
 		this.frameHookInstalled = true;
 
 		const original = window.requestAnimationFrame;
-		if (typeof original !== 'function') return;
+		if (typeof original !== 'function') {
+			log.warn('capture', 'requestAnimationFrame is unavailable; falling back to draw-call boundaries');
+			return;
+		}
 
 		let frameOpen = false;
 		const controller = this;
 
 		window.requestAnimationFrame = function (callback) {
 			return original.call(window, function (timestamp) {
-				if (!frameOpen && controller.busy) {
+				controller.framesObserved++;
+
+				if (!frameOpen && controller.busy && !controller.cancelled) {
 					frameOpen = true;
 					controller._beginFrame();
 					// All rAF callbacks for one frame run in a single task, so a
@@ -133,6 +153,28 @@ export class CaptureController {
 		try {
 			window.requestAnimationFrame.toString = original.toString.bind(original);
 		} catch { /* not critical */ }
+
+		log.debug('hooks', 'frame boundary hook installed');
+	}
+
+	/**
+	 * Fallback boundary, used when a draw arrives without our rAF wrapper having
+	 * opened a frame. That happens whenever the page drives rendering by some
+	 * other means — a cached rAF reference, a setTimeout loop, a scroll handler.
+	 * All draws for one frame land in a single task, so closing the frame on the
+	 * next macrotask is a sound boundary regardless of what schedules the work.
+	 */
+	noteDrawWhileArmed() {
+		if (!this.busy || this.cancelled || this._drawBoundaryScheduled) return;
+
+		this._drawBoundaryScheduled = true;
+		log.debug('capture', 'frame opened by a draw call rather than an animation frame');
+		this._beginFrame();
+
+		setTimeout(() => {
+			this._drawBoundaryScheduled = false;
+			this._endFrame();
+		}, 0);
 	}
 
 	_beginFrame() {
@@ -143,7 +185,6 @@ export class CaptureController {
 
 	_endFrame() {
 		if (!this.busy || this.cancelled) return;
-		this._clearFallback();
 
 		// WebGL readback is synchronous; WebGPU has to submit a copy and await a
 		// buffer map, so the two paths are collected differently.
@@ -159,6 +200,26 @@ export class CaptureController {
 
 		if (!results.length && !gpuPending.length) return;
 
+		// A frame that produced no draws is not a failure — the page may simply
+		// have animated something unrelated, or not rendered this tick. Re-arm
+		// and keep waiting; only the arm timeout decides we are truly stuck.
+		// Without this, any stray animation frame consumes the capture.
+		const gotDraws = results.some(r => r.draws.length > 0);
+		if (!gpuPending.length && !gotDraws) {
+			log.debug('capture', 'frame yielded no draws; staying armed');
+			const settings = getSettings();
+			for (const ripper of activeRippers()) ripper.arm(settings);
+			for (const ripper of activeGPURippers()) ripper.arm(settings);
+			this.setStage(Stage.ARMED, {
+				message: 'Waiting for the page to draw. Orbit or move the camera — the capture will fire on the next frame.',
+				waiting: true,
+			});
+			return;
+		}
+
+		// Committed to finishing, so the arm timers are no longer needed.
+		this._clearFallback();
+
 		const collect = gpuPending.length
 			? (this.setStage(Stage.READING_BUFFERS, { message: 'Reading GPU buffers' }),
 				Promise.all(gpuPending).then(gpuResults => results.concat(gpuResults.filter(Boolean))))
@@ -173,31 +234,57 @@ export class CaptureController {
 			});
 	}
 
-	/** If the page never schedules an animation frame, say so rather than hanging. */
+	/**
+	 * Stay armed while the page is idle rather than failing immediately.
+	 *
+	 * Viewers that render on demand — Sketchfab, most model viewers — draw
+	 * nothing until you touch them. Giving up after a second and a half made the
+	 * documented workflow ("arm, then orbit") impossible. Instead the overlay
+	 * says what it is waiting for and the capture stays live.
+	 */
 	_armFallback(settings) {
 		this._clearFallback();
 		if (settings.frameBoundary === 'clear') return;
 
-		this._fallbackTimer = setTimeout(() => {
-			if (!this.busy || this.cancelled) return;
+		this._framesAtArm = this.framesObserved;
 
-			const anyCapturing = activeRippers().some(r => r.capturing)
-				|| activeGPURippers().some(r => r.capturing);
-			if (anyCapturing) return;
+		this._idleHintTimer = setTimeout(() => {
+			if (!this.busy || this.cancelled || this._anyCapturing()) return;
+			this.setStage(Stage.ARMED, {
+				message: 'Waiting for the page to draw. Orbit or move the camera — the capture will fire on the next frame.',
+				waiting: true,
+			});
+		}, IDLE_HINT_MS);
 
-			const message = 'The page has not drawn a frame since the capture was triggered. Interact with the scene (orbit or move the camera) and try again.';
-			log.warn('capture', message);
+		this._armTimer = setTimeout(() => {
+			if (!this.busy || this.cancelled || this._anyCapturing()) return;
+
+			const drew = this.framesObserved > this._framesAtArm;
+			const message = drew
+				? 'The page is animating, but no draw calls reached the capture. Its renderer may run in a worker or on an OffscreenCanvas, which this cannot reach.'
+				: 'The page drew nothing for 30 seconds. Interact with the scene and trigger the capture again.';
+
+			log.warn('capture', message, { framesObserved: this.framesObserved, atArm: this._framesAtArm });
 			for (const ripper of rippers) ripper.cancel();
 			for (const ripper of gpuRippers) ripper.cancel();
 			this.busy = false;
-			this.setStage(Stage.FAILED, { message, reason: 'no-frame' });
-		}, RAF_TIMEOUT_MS);
+			this.setStage(Stage.FAILED, {
+				message,
+				reason: drew ? 'no-draws' : 'no-frame',
+			});
+		}, ARM_TIMEOUT_MS);
+	}
+
+	_anyCapturing() {
+		return activeRippers().some(r => r.capturing) || activeGPURippers().some(r => r.capturing);
 	}
 
 	_clearFallback() {
-		if (this._fallbackTimer !== null) {
-			clearTimeout(this._fallbackTimer);
-			this._fallbackTimer = null;
+		for (const key of ['_idleHintTimer', '_armTimer']) {
+			if (this[key] !== null) {
+				clearTimeout(this[key]);
+				this[key] = null;
+			}
 		}
 	}
 

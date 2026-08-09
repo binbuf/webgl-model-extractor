@@ -33,8 +33,9 @@ const COPY_DST = 0x0008;          // GPUBufferUsage.COPY_DST
 const TEXTURE_COPY_SRC = 0x0001;  // GPUTextureUsage.COPY_SRC
 
 export class GPURipper {
-	constructor(device) {
+	constructor(device, { onDrawWhileArmed } = {}) {
 		this.device = device;
+		this.onDrawWhileArmed = onDrawWhileArmed ?? (() => {});
 		this.enabled = true;
 		this.armed = false;
 		this.capturing = false;
@@ -394,7 +395,11 @@ export class GPURipper {
 	}
 
 	_record(state, draw) {
-		if (!this.capturing || !state.pipeline) return;
+		if (!state.pipeline) return;
+		if (!this.capturing) {
+			if (this.armed) this.onDrawWhileArmed();
+			if (!this.capturing) return;
+		}
 		if (this.draws.length >= (this.settings?.maxDrawCallsPerCapture ?? 20000)) return;
 
 		this.draws.push({

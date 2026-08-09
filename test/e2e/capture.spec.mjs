@@ -228,42 +228,72 @@ test('WebGL2: VAO-bound attribute state is read correctly', async () => {
 	await page.close();
 });
 
-test('an idle viewer reports why it cannot capture, then succeeds once drawing', async () => {
+test('an on-demand viewer stays armed while idle and fires once it draws', async () => {
+	// This is the Sketchfab shape: the viewer renders one frame and then stops
+	// until you touch it. Arming must persist across idle frames rather than
+	// being consumed by the first unrelated animation frame.
 	const page = await context.newPage();
 	await page.goto('/idle-viewer.html');
 	await page.waitForFunction(() => window.FRAMES === 1);
 
-	// Watch the status the capture reports back to the bridge.
 	await page.evaluate(() => {
 		window.__statuses = [];
+		window.__captured = null;
 		window.addEventListener('message', event => {
 			const data = event.data;
-			if (data?.channel === 'webgl-ripper' && data.type === 'main:status') {
-				window.__statuses.push(data.payload);
-			}
+			if (data?.channel !== 'webgl-ripper') return;
+			if (data.type === 'main:status') window.__statuses.push(data.payload);
+			if (data.type === 'main:download') window.__captured = data.payload;
 		});
 	});
 
 	await page.evaluate(() => window.__webglRipper.capture());
+
+	// It must report that it is waiting, not that it failed.
 	await page.waitForFunction(
-		() => window.__statuses.some(s => s.stage === 'failed'),
+		() => window.__statuses.some(s => s.waiting === true),
 		null,
 		{ timeout: 10_000 }
 	);
 
-	const failure = await page.evaluate(
-		() => window.__statuses.find(s => s.stage === 'failed')
+	const failedEarly = await page.evaluate(
+		() => window.__statuses.some(s => s.stage === 'failed')
 	);
-	expect(failure.reason, 'the specific cause must be reported').toBe('no-frame');
-	expect(failure.message).toContain('not drawn a frame');
+	expect(failedEarly, 'an idle page must not fail the capture outright').toBe(false);
 
-	// Now start rendering, as orbiting the camera would, and retry.
+	// Now interact, as orbiting the camera would. No re-trigger needed.
 	await page.evaluate(() => window.startAnimating());
+	await page.waitForFunction(() => window.__captured !== null, null, { timeout: 15_000 });
+
+	const file = await page.evaluate(async () => {
+		const response = await fetch(window.__captured.url);
+		return Array.from(new Uint8Array(await response.arrayBuffer()));
+	});
+
+	const { json } = parseGLB(file);
+	expect(json.meshes, 'the capture fires on the frame drawn after interaction').toHaveLength(1);
+
+	await page.close();
+});
+
+test('a cached requestAnimationFrame reference still yields a capture', async () => {
+	// Engines commonly do `var raf = window.requestAnimationFrame || ...` at
+	// module init. A frame hook installed at capture time would never be called,
+	// which is exactly how a real Sketchfab capture hung. The hook now goes in at
+	// document_start, and draw calls provide a second, independent boundary.
+	const page = await context.newPage();
+	await page.goto('/cached-raf.html');
 	await page.waitForFunction(() => window.FRAMES > 3);
 
+	const usedCachedReference = await page.evaluate(() => window.USED_CACHED_RAF);
+	expect(usedCachedReference, 'fixture must genuinely bypass window.requestAnimationFrame').toBe(true);
+
 	const file = await captureScene(page);
-	const { json } = parseGLB(file.data);
+	const { json, bin } = parseGLB(file.data);
+
 	expect(json.meshes).toHaveLength(1);
+	const positions = readAccessor(json, bin, json.meshes[0].primitives[0].attributes.POSITION);
+	expect(Array.from(positions)).toEqual([0, 0.5, 0, -0.5, -0.5, 0, 0.5, -0.5, 0]);
 
 	await page.close();
 });

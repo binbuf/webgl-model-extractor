@@ -35,14 +35,22 @@ onSettingsChanged(settings => {
 	overlay.configure(settings);
 });
 
-installContextHook({
+// Every hook below has to be installed before page code runs, for the same
+// reason: whatever a page captures a reference to, or creates, before we are in
+// place is permanently out of reach.
+//
+//  - getContext: a context obtained first is never wrapped.
+//  - requestAnimationFrame: engines cache it at module init, so a hook
+//    installed at capture time is simply never called.
+//  - WebGPU descriptors: resource usage flags are immutable after creation.
+const captureHooks = {
 	onFrameCaptured: () => {},
-});
+	onDrawWhileArmed: () => controller.noteDrawWhileArmed(),
+};
 
-// WebGPU resource usage is immutable after creation, so the hook must be in
-// place before the page creates its first buffer — hence installing here at
-// document_start rather than lazily on first capture.
-installWebGPUHook();
+installContextHook(captureHooks);
+installWebGPUHook(captureHooks);
+controller.installFrameHook();
 
 // ------------------------------------------------------------------ triggers
 

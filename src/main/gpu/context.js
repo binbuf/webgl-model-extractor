@@ -14,7 +14,7 @@ import { GPURipper } from './ripper.js';
 
 export const gpuRippers = [];
 
-export function installWebGPUHook() {
+export function installWebGPUHook(hooks = {}) {
 	if (typeof navigator === 'undefined' || !navigator.gpu) {
 		log.debug('hooks', 'WebGPU is not available in this browser');
 		return false;
@@ -23,7 +23,7 @@ export function installWebGPUHook() {
 	const attach = (device) => {
 		if (!device || device.__wgrRipper) return device;
 		try {
-			const ripper = new GPURipper(device);
+			const ripper = new GPURipper(device, hooks);
 			Object.defineProperty(device, '__wgrRipper', {
 				value: ripper, enumerable: false, configurable: true,
 			});
