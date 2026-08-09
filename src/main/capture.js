@@ -9,13 +9,15 @@
  * visible message.
  */
 
-import { Scene, Semantic } from '../shared/ir.js';
+import { Scene, Semantic, transformPoint } from '../shared/ir.js';
 import { Stage } from '../shared/protocol.js';
 import { log } from '../shared/log.js';
 import { getSettings, reportStatus, sendDiagnostics } from './runtime.js';
 import { activeRippers, rippers } from './gl/context.js';
 import { activeGPURippers, gpuRippers } from './gpu/context.js';
 import { encodePNG } from './gl/textures.js';
+import { describeMaterial } from './gl/materials.js';
+import { GL_TYPE_NAMES } from './gl/geometry.js';
 import { exportGLB } from '../exporters/glb.js';
 import { exportOBJ } from '../exporters/obj.js';
 import { deliver, buildBasename, formatBytes } from './download.js';
@@ -222,7 +224,7 @@ export class CaptureController {
 		// Without this, any stray animation frame consumes the capture.
 		const gotDraws = results.some(r => r.draws.length > 0);
 		if (!gpuPending.length && !gotDraws) {
-			log.debug('capture', 'frame yielded no draws; staying armed');
+			log.trace('capture', 'frame yielded no draws; staying armed');
 			const settings = getSettings();
 			for (const ripper of activeRippers()) ripper.arm(settings);
 			for (const ripper of activeGPURippers()) ripper.arm(settings);
@@ -373,6 +375,15 @@ export class CaptureController {
 					});
 				});
 			}
+
+			// Reported here rather than in the frame stats, which are snapshotted
+			// before any readback has happened and so always said zero. A texture
+			// that went missing is only explainable at this point.
+			log.info('textures', 'texture readback finished', {
+				pending: pendingTextures,
+				read: results.reduce((sum, r) => sum + (r.collector?.read ?? 0), 0),
+				skipped: results.reduce((sum, r) => sum + (r.collector?.skipped ?? 0), 0),
+			});
 		}
 
 		if (this.cancelled) {
@@ -384,10 +395,22 @@ export class CaptureController {
 
 		const scene = new Scene();
 		const imageIndexByKey = new Map();
+		/** Image key -> how its alpha channel should be interpreted. */
+		const alphaModeByKey = new Map();
+		/** Image key -> a flat colour, for textures that are really just a colour. */
+		const swatchByKey = new Map();
 
 		for (const result of results) {
 			for (const entry of result.collector?.entries() ?? []) {
-				if (imageIndexByKey.has(entry.key)) continue;
+				if (imageIndexByKey.has(entry.key) || swatchByKey.has(entry.key)) continue;
+				if (entry.alphaMode) alphaModeByKey.set(entry.key, entry.alphaMode);
+
+				// A colour swatch becomes a factor, so it is never emitted as an image
+				// and never needs UVs to be sampled with.
+				if (entry.swatch) {
+					swatchByKey.set(entry.key, entry.swatch);
+					continue;
+				}
 				try {
 					const png = await encodePNG(entry.pixels, entry.width, entry.height);
 					if (!png) continue;
@@ -414,19 +437,50 @@ export class CaptureController {
 		let usedModelViewOnly = false;
 
 		for (const result of results) {
+			result.draws = dropRedundantUntexturedPasses(dropEnvironmentShells(keepRichestPerGeometry(result.draws)));
+		}
+
+		for (const result of results) {
 			for (const draw of result.draws) {
 				let materialIndex = null;
 				if (draw.material) {
+					// A texture slot needs UVs to be sampled. Wiring one onto a mesh
+					// that has no TEXCOORD_0 is a spec violation the validator rejects,
+					// and it renders as nothing useful anyway.
+					const hasUVs = Boolean(draw.attributes?.[Semantic.TEXCOORD_0]);
 					const textures = {};
+					const resolved = {};
+					let baseColorFactor = null;
+
 					for (const [slot, key] of Object.entries(draw.material.textures)) {
+						// A flat colour needs no UVs and must not be sampled as an image.
+						const swatch = swatchByKey.get(key);
+						if (swatch) {
+							if (slot === 'baseColor') baseColorFactor = swatch;
+							continue;
+						}
 						const index = imageIndexByKey.get(key);
-						if (index !== undefined) textures[slot] = index;
+						if (index === undefined || !hasUVs) continue;
+						textures[slot] = index;
+						resolved[slot] = key;
 					}
-					if (Object.keys(textures).length) {
+
+					if (Object.keys(textures).length || baseColorFactor) {
+						// Identity is computed here, not at extraction: only now have the
+						// contested textures been classified and the images that failed to
+						// encode been dropped, so this is the first point the slot map is
+						// final.
+						const { key, name } = describeMaterial(resolved);
+						// Transparency follows the base color image: it is the only slot
+						// whose alpha the renderer treats as coverage.
+						const alphaMode = alphaModeByKey.get(resolved.baseColor) ?? 'OPAQUE';
+						const colourKey = baseColorFactor ? `|c:${baseColorFactor.map(v => v.toFixed(3))}` : '';
 						materialIndex = scene.addMaterial({
-							name: draw.material.name,
+							name,
 							textures,
-							key: draw.material.key,
+							key: `${key}|a:${alphaMode}${colourKey}`,
+							alphaMode,
+							...(baseColorFactor ? { baseColorFactor } : {}),
 						});
 					}
 				}
@@ -505,12 +559,270 @@ export class CaptureController {
 	}
 }
 
-/** Human-readable names for the GL types an attribute can be stored as. */
-const GL_TYPE_NAMES = {
-	0x1400: 'BYTE', 0x1401: 'UNSIGNED_BYTE', 0x1402: 'SHORT', 0x1403: 'UNSIGNED_SHORT',
-	0x1404: 'INT', 0x1405: 'UNSIGNED_INT', 0x1406: 'FLOAT', 0x140b: 'HALF_FLOAT',
-	0x8d9f: 'INT_2_10_10_10_REV', 0x8368: 'UNSIGNED_INT_2_10_10_10_REV',
-};
+/**
+ * Drop the box the scene is painted inside.
+ *
+ * Environment and skybox passes draw a handful of vertices that enclose
+ * everything else. They are not part of the model, they carry the cube map
+ * rather than a material, and because they are typically an order of magnitude
+ * larger than the subject they destroy the scale of the import — a captured
+ * figure 0.5 units tall arrives inside a 5-unit cube, so every viewer frames the
+ * cube and the model is a speck inside it.
+ *
+ * Identified by what makes them what they are, rather than by engine: too few
+ * vertices to be a model, and bounds that dwarf everything else.
+ *
+ * Two shapes qualify. A skybox encloses the scene, so it is caught by volume. A
+ * backdrop or ground plane is flat, so its volume is zero and no volume test
+ * will ever catch it — it is caught by spanning far more of two axes than the
+ * subject does while carrying no material of its own.
+ */
+function dropEnvironmentShells(draws) {
+	if (draws.length < 2) return draws;
+
+	const boxes = draws.map(boundsOfDraw);
+	const kept = [];
+
+	for (let i = 0; i < draws.length; i++) {
+		const box = boxes[i];
+		const vertices = vertexCountOf(draws[i]);
+
+		if (box && vertices > 0 && vertices <= 64) {
+			// Union of everything else, so a shell is judged against the subject
+			// rather than against its own siblings one at a time.
+			const others = boxes.filter((other, j) => j !== i && other);
+			if (others.length) {
+				const union = others.reduce(mergeBounds);
+				if (contains(box, union) && volume(box) > volume(union) * 3) {
+					log.info('geometry', `dropping a ${vertices}-vertex shell enclosing the scene (skybox or environment)`);
+					continue;
+				}
+				if (isBackdrop(box, union, draws[i])) {
+					log.info('geometry', `dropping a ${vertices}-vertex backdrop spanning the scene (ground plane or background)`);
+					continue;
+				}
+			}
+		}
+		kept.push(draws[i]);
+	}
+
+	return kept.length ? kept : draws;
+}
+
+/**
+ * Drop an untextured pass drawn over the whole model.
+ *
+ * Engines render the subject more than once per frame: a depth prepass, a
+ * shadow pass, a cel-shading outline. Those passes carry no material, and when
+ * one batches geometry that the shaded passes draw separately — one draw for
+ * the model, three for its material groups — `keepRichestPerGeometry` cannot
+ * collapse them, because the vertex ranges genuinely differ.
+ *
+ * They are not harmless. An untextured copy of the whole model imports as flat
+ * black geometry sitting exactly on top of the textured version, which is why a
+ * capture can contain perfect meshes and perfect textures and still render as a
+ * black husk.
+ *
+ * Two things identify one: it carries no texture, and it occupies the same
+ * space as everything textured put together. An outline hull additionally culls
+ * front faces, which no ordinary material pass does.
+ */
+function dropRedundantUntexturedPasses(draws) {
+	if (draws.length < 2) return draws;
+
+	const isTextured = draw => Boolean(draw.material && Object.keys(draw.material.textures ?? {}).length);
+	const texturedBoxes = draws.filter(isTextured).map(boundsOfDraw).filter(Boolean);
+	if (!texturedBoxes.length) return draws;
+
+	const subject = texturedBoxes.reduce(mergeBounds);
+	const kept = draws.filter(draw => {
+		if (isTextured(draw)) return true;
+
+		const box = boundsOfDraw(draw);
+		if (!box) return true;
+		if (!draw.cullsFrontFaces && !coversSameSpace(box, subject)) return true;
+
+		const why = draw.cullsFrontFaces ? 'back-face-only outline hull' : 'untextured pass over the whole model';
+		log.info('geometry', `dropping a ${vertexCountOf(draw)}-vertex ${why}`);
+		return false;
+	});
+
+	// Never let this empty the capture: a model that is genuinely untextured is
+	// better exported plain than not at all.
+	return kept.length ? kept : draws;
+}
+
+/** Two boxes describing the same region, to a tenth of the region's size. */
+function coversSameSpace(box, subject) {
+	return [0, 1, 2].every(axis => {
+		const slack = Math.max(subject.max[axis] - subject.min[axis], 1e-6) * 0.1;
+		return Math.abs(box.min[axis] - subject.min[axis]) <= slack
+			&& Math.abs(box.max[axis] - subject.max[axis]) <= slack;
+	});
+}
+
+/**
+ * An untextured quad that dwarfs the subject.
+ *
+ * Planarity is not testable here. A backdrop is tilted to face the camera, so
+ * once its node transform is applied its world-space box has depth on every
+ * axis — the plane through the middle of it is not axis-aligned. Sheer size
+ * relative to everything else is the property that survives the transform.
+ *
+ * Requiring no material is what separates a backdrop from a genuine low-poly
+ * part of the model, like a base or a card. A textured quad is kept.
+ */
+function isBackdrop(box, union, draw) {
+	if (draw.material && Object.keys(draw.material.textures ?? {}).length) return false;
+
+	const spans = [0, 1, 2].map(axis => box.max[axis] - box.min[axis]);
+	const subject = [0, 1, 2].map(axis => union.max[axis] - union.min[axis]);
+
+	const oversized = spans.filter((span, axis) => span > Math.max(subject[axis], 1e-6) * 3);
+	return oversized.length >= 2 && Math.max(...spans) > Math.max(...subject) * 3;
+}
+
+function vertexCountOf(draw) {
+	const position = draw.attributes?.[Semantic.POSITION];
+	if (!position?.array?.length) return 0;
+	return Math.floor(position.array.length / (position.components || 3));
+}
+
+/** World-ish bounds: local positions through the draw's own node matrix. */
+function boundsOfDraw(draw) {
+	const position = draw.attributes?.[Semantic.POSITION];
+	if (!position?.array?.length) return null;
+
+	const array = position.array;
+	const components = position.components || 3;
+	const matrix = draw.transform?.matrix ?? null;
+
+	const min = [Infinity, Infinity, Infinity];
+	const max = [-Infinity, -Infinity, -Infinity];
+
+	// Sampling is enough for a containment test and keeps this off the critical
+	// path for million-vertex meshes.
+	const step = Math.max(components, Math.floor(array.length / (3000 * components)) * components);
+	for (let i = 0; i + 2 < array.length; i += step) {
+		const point = matrix
+			? transformPoint(matrix, array[i], array[i + 1], array[i + 2])
+			: [array[i], array[i + 1], array[i + 2]];
+		for (let c = 0; c < 3; c++) {
+			if (point[c] < min[c]) min[c] = point[c];
+			if (point[c] > max[c]) max[c] = point[c];
+		}
+	}
+
+	return min.every(Number.isFinite) && max.every(Number.isFinite) ? { min, max } : null;
+}
+
+const mergeBounds = (a, b) => ({
+	min: a.min.map((v, i) => Math.min(v, b.min[i])),
+	max: a.max.map((v, i) => Math.max(v, b.max[i])),
+});
+
+function contains(outer, inner) {
+	const slack = 1e-4;
+	return outer.min.every((v, i) => v <= inner.min[i] + slack)
+		&& outer.max.every((v, i) => v >= inner.max[i] - slack);
+}
+
+function volume(box) {
+	return box.max.reduce((product, v, i) => product * Math.max(v - box.min[i], 1e-6), 1);
+}
+
+/**
+ * Collapse draws that render the same geometry more than once in a frame.
+ *
+ * Real engines draw each object several times per frame: a depth prepass, a
+ * shadow map, an outline, then the shaded pass. Every one of those reaches the
+ * capture, and only the last carries the textures — which is how a rip ends up
+ * with the model in it twice, half of it untextured. On a measured Sketchfab
+ * capture this was 47% of all primitives.
+ *
+ * Identifying each kind of pass would mean recognising every engine's technique.
+ * Recognising *the same geometry drawn twice* does not: draws are grouped by the
+ * buffers they read, and the richest one wins. Whichever pass carried the
+ * material is the one that survives, whatever that pass happened to be.
+ */
+function keepRichestPerGeometry(draws) {
+	const groups = new Map();
+	const passthrough = [];
+
+	for (const draw of draws) {
+		// No geometry key means nothing to compare it against; keep it as-is.
+		if (!draw.geometryKey) {
+			passthrough.push(draw);
+			continue;
+		}
+		if (!groups.has(draw.geometryKey)) groups.set(draw.geometryKey, []);
+		groups.get(draw.geometryKey).push(draw);
+	}
+
+	const merged = [...groups.values()].map(mergePasses);
+	const kept = new Set([...passthrough, ...merged]);
+	const dropped = draws.length - kept.size;
+	if (dropped > 0) {
+		log.info('geometry', `merged ${dropped} redundant draws of geometry already captured`);
+	}
+	// Preserve submission order; it is the closest thing to a scene order we have.
+	return draws.filter(draw => kept.has(draw)).map(draw => draw.__merged ?? draw);
+}
+
+/**
+ * Combine several passes over the same geometry into the best single draw.
+ *
+ * The passes are not merely redundant — they are good at different things. A
+ * depth prepass typically runs a shader we could re-execute through transform
+ * feedback, which gives positions the engine itself computed, decode and all.
+ * The shaded pass usually cannot be re-executed, but it is the one holding the
+ * textures. Picking either one alone loses something: on the measured Sketchfab
+ * capture, taking the shaded pass gave a correctly textured model flattened to a
+ * sliver, because its quantization decode had to be guessed at.
+ *
+ * So: positions from whichever pass ran the page's own shader, material and the
+ * remaining attributes from whichever pass has them.
+ */
+function mergePasses(group) {
+	if (group.length === 1) return group[0];
+
+	const richest = group.reduce((best, draw) => (richness(draw) > richness(best) ? draw : best));
+	const authoritative = group.find(draw => draw.shaderCaptured);
+
+	if (!authoritative || authoritative === richest) return richest;
+
+	const source = richest.attributes[Semantic.POSITION];
+	const better = authoritative.attributes[Semantic.POSITION];
+	if (!source || !better) return richest;
+
+	// Compare vertex *counts*, not array lengths. A shader-captured position is
+	// always 3 components while a raw quantized one is often 4, so comparing
+	// lengths never matched — the swap silently declined every time and the
+	// capture kept the positions it was trying to replace.
+	const sourceVertices = source.array.length / (source.components || 3);
+	const betterVertices = better.array.length / (better.components || 3);
+	if (sourceVertices !== betterVertices) {
+		log.debug('geometry', 'not merging passes: vertex counts differ', { sourceVertices, betterVertices });
+		return richest;
+	}
+
+	log.info('geometry', 'taking positions from the pass that ran the page\'s own vertex shader');
+
+	richest.__merged = {
+		...richest,
+		attributes: { ...richest.attributes, [Semantic.POSITION]: better },
+		transform: authoritative.transform ?? richest.transform,
+		shaderCaptured: true,
+	};
+	return richest;
+}
+
+/** How much a draw is worth keeping: textures first, then attributes. */
+function richness(draw) {
+	const textures = draw.material ? Object.keys(draw.material.textures ?? {}).length : 0;
+	const attributes = Object.keys(draw.attributes ?? {}).length;
+	return textures * 10 + attributes;
+}
 
 /**
  * Report what the captured geometry actually looks like.
@@ -571,6 +883,11 @@ function reportGeometry(results, scene) {
 		drawsWithTransform: withTransform,
 		drawsUsingModelViewOnly: modelViewOnly,
 		drawsTotal: draws.length,
+		// An untextured draw that survives to here is the usual reason a model
+		// imports as a black husk, so say what it was drawn with.
+		untexturedDraws: draws
+			.filter(d => !(d.material && Object.keys(d.material.textures ?? {}).length))
+			.map(d => `${vertexCountOf(d)}v cull=${d.cullsFrontFaces ? 'FRONT' : 'back/none'}`),
 		screenSpacePassesSkipped: results.reduce((sum, r) => sum + (r.stats?.skippedScreenSpace ?? 0), 0),
 		transformUniforms: [...uniformNames].slice(0, 32),
 	};

@@ -29,6 +29,10 @@ class TextureRecord {
 		this.compressed = false;
 		this.immutable = false;
 		this.isCube = false;
+		/** Layers of a 2D array, or slices of a 3D texture. 0 when neither. */
+		this.depth = 0;
+		/** The target it was first bound to, which is what it is. */
+		this.target = 0;
 		this.label = null;
 	}
 }
@@ -60,6 +64,11 @@ export class GLState {
 		this.textureUnits = new Map();
 		this.activeTextureUnit = 0;
 		this.boundTexture2D = null;
+		/** target -> currently bound texture, for the upload hooks. */
+		this.boundTextures = new Map();
+		/** Face culling, shadowed so draws can be classified without a GL query. */
+		this.cullEnabled = false;
+		this.cullMode = gl.BACK;
 		/** WebGLTexture -> TextureRecord */
 		this.textures = new WeakMap();
 
@@ -69,6 +78,8 @@ export class GLState {
 		this.programSources = new WeakMap();
 		/** WebGLShader -> type */
 		this.shaderType = new WeakMap();
+		/** WebGLProgram -> the shader objects the page actually attached. */
+		this.programShaders = new WeakMap();
 
 		/**
 		 * Attribute state per vertex array object.
@@ -244,16 +255,43 @@ export class GLState {
 
 	bindTexture(target, texture) {
 		const gl = this.gl;
-		if (target === gl.TEXTURE_2D) {
-			this.boundTexture2D = texture;
-			if (texture) this.textureUnits.set(this.activeTextureUnit, texture);
-			else this.textureUnits.delete(this.activeTextureUnit);
+		if (target === gl.TEXTURE_2D) this.boundTexture2D = texture;
+		this.boundTextures.set(target, texture);
+
+		// One unit holds a binding per target at the same time, so the unit map has
+		// to be keyed by both.
+		let bindings = this.textureUnits.get(this.activeTextureUnit);
+		if (!bindings) {
+			bindings = new Map();
+			this.textureUnits.set(this.activeTextureUnit, bindings);
 		}
-		if (texture && !this.textures.has(texture)) this.textures.set(texture, new TextureRecord());
+		if (texture) bindings.set(target, texture);
+		else bindings.delete(target);
+
+		if (texture && !this.textures.has(texture)) {
+			const record = new TextureRecord();
+			record.target = target;
+			record.isCube = target === gl.TEXTURE_CUBE_MAP;
+			this.textures.set(texture, record);
+		}
 	}
 
-	getTextureAt(unit) {
-		return this.textureUnits.get(unit) ?? null;
+	/**
+	 * The texture a sampler reading this unit sees.
+	 *
+	 * Which binding that is depends on the sampler's type, because a unit holds
+	 * one per target simultaneously. Tracking only TEXTURE_2D meant that once a
+	 * page bound a cube or an array over a unit, the stale 2D texture underneath
+	 * was still handed out — producing a confident read of an unrelated image,
+	 * which is indistinguishable from a correct one until you look at it.
+	 */
+	getTextureAt(unit, target = this.gl.TEXTURE_2D) {
+		return this.textureUnits.get(unit)?.get(target) ?? null;
+	}
+
+	/** The texture currently bound to a target, for the upload hooks. */
+	boundTexture(target) {
+		return this.boundTextures.get(target) ?? null;
 	}
 
 	record(texture) {
@@ -268,12 +306,23 @@ export class GLState {
 
 	/** Record dimensions for the currently bound 2D texture. */
 	noteTextureSize(width, height, extra = {}) {
-		const rec = this.record(this.boundTexture2D);
+		this.noteTextureSizeFor(this.boundTexture2D, width, height, extra);
+	}
+
+	/**
+	 * Record dimensions for the texture bound to an arbitrary target.
+	 *
+	 * Array and 3D uploads carry a depth, and without it there is no way to know
+	 * how many layers a later readback would have to walk.
+	 */
+	noteTextureSizeFor(texture, width, height, extra = {}) {
+		const rec = this.record(texture);
 		if (!rec) return;
 		// texSubImage2D can be called with a sub-rectangle; never shrink.
 		if (width > rec.width) rec.width = width;
 		if (height > rec.height) rec.height = height;
-		Object.assign(rec, extra);
+		if (extra.depth !== undefined && extra.depth > rec.depth) rec.depth = extra.depth;
+		Object.assign(rec, { ...extra, depth: rec.depth });
 	}
 
 	getTextureRecord(texture) {
@@ -283,27 +332,85 @@ export class GLState {
 	// ------------------------------------------------------------- shaders
 
 	setShaderSource(shader, source) {
-		if (shader && typeof source === 'string') this.shaderSource.set(shader, source);
+		this.shaderSourceCalls = (this.shaderSourceCalls ?? 0) + 1;
+		if (shader && typeof source === 'string') {
+			this.shaderSource.set(shader, source);
+			this.shaderSourceRecorded = (this.shaderSourceRecorded ?? 0) + 1;
+		}
 	}
 
 	noteShaderType(shader, type) {
 		if (shader) this.shaderType.set(shader, type);
 	}
 
+	attachShader(program, shader) {
+		if (!program || !shader) return;
+		let attached = this.programShaders.get(program);
+		if (!attached) {
+			attached = [];
+			this.programShaders.set(program, attached);
+		}
+		if (!attached.includes(shader)) attached.push(shader);
+	}
+
+	detachShader(program, shader) {
+		const attached = this.programShaders.get(program);
+		if (!attached) return;
+		const at = attached.indexOf(shader);
+		if (at >= 0) attached.splice(at, 1);
+	}
+
 	linkProgram(program) {
 		const gl = this.gl;
 		if (!program) return;
 		try {
-			const shaders = gl.getAttachedShaders(program) ?? [];
+			// Our own record first. getAttachedShaders is specified to return the
+			// attached shaders, but the wrappers it hands back are not necessarily
+			// the same JS objects the page passed to shaderSource, and the source
+			// map is keyed on those objects. On Sketchfab that mismatch lost the
+			// fragment and vertex source of the shaded pass entirely — which in turn
+			// disabled dataflow attribute semantics, transform-feedback capture and
+			// any hope of resolving a sampler by what it feeds.
+			const shaders = this.programShaders.get(program) ?? gl.getAttachedShaders(program) ?? [];
 			const sources = { vertex: null, fragment: null };
 			for (const shader of shaders) {
-				const source = this.shaderSource.get(shader);
+				// Ask GL before trusting our own shadow copy. getShaderSource returns
+				// the string the driver actually holds, so it survives every way a
+				// page can set source without our hook seeing it — which is how
+				// Sketchfab's shaded pass kept arriving with nothing recorded even
+				// though the program linked fine.
+				let source = null;
+				try {
+					source = gl.getShaderSource(shader);
+				} catch (error) {
+					log.trace('hooks', 'getShaderSource failed:', error);
+				}
+				if (!source) source = this.shaderSource.get(shader);
 				if (!source) continue;
+
 				const type = this.shaderType.get(shader) ?? gl.getShaderParameter(shader, gl.SHADER_TYPE);
 				if (type === gl.VERTEX_SHADER) sources.vertex = source;
 				else if (type === gl.FRAGMENT_SHADER) sources.fragment = source;
 			}
 			this.programSources.set(program, sources);
+
+			// Which half of this failed matters: no attached shaders means the
+			// program was assembled somewhere we cannot see, whereas attached
+			// shaders with no recorded source means shaderSource was called before
+			// the hook existed — a different problem with a different fix.
+			if (!sources.vertex) {
+				// Distinguishing these is the whole point: zero shaderSource calls
+				// means the hook never fired (the page reached the context another
+				// way), whereas calls-but-no-match means the shaders were sourced
+				// before this context was hooked.
+				log.warn('hooks', 'linked a program with no vertex source recorded', {
+					attachedShaders: shaders.length,
+					fromAttachHook: this.programShaders.has(program),
+					withRecordedSource: shaders.filter(s => this.shaderSource.has(s)).length,
+					shaderSourceCallsSeen: this.shaderSourceCalls ?? 0,
+					shaderSourceStringsRecorded: this.shaderSourceRecorded ?? 0,
+				});
+			}
 		} catch (error) {
 			log.debug('hooks', 'could not associate shader sources with program:', error);
 		}

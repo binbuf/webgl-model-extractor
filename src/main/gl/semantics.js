@@ -20,6 +20,9 @@
 
 import { Semantic } from '../../shared/ir.js';
 import { log } from '../../shared/log.js';
+import { GLType } from './geometry.js';
+
+const isByteType = type => type === GLType.UNSIGNED_BYTE || type === GLType.BYTE;
 
 // ------------------------------------------------------------ tier 3 tables
 
@@ -326,7 +329,15 @@ export function inferFromData(data, attrib) {
 
 	if (components === 3 && unitLength / sampleCount > 0.9) return Semantic.NORMAL;
 	if (components === 2 && inUnitRange / sampleCount > 0.8) return Semantic.TEXCOORD_0;
-	if (components === 4 && attrib?.normalized && fraction01 > 0.95) return Semantic.COLOR_0;
+	// Restricted to byte-sized components on purpose. Any normalized integer is
+	// by definition inside 0..1 once un-normalized, so "4 normalized components
+	// in 0..1" also describes a quantized *position* — which is how Sketchfab
+	// stores geometry, and matching it here classified every position as a colour
+	// and dropped the entire draw for having none. Vertex colours in the wild are
+	// 4 x UNSIGNED_BYTE; wider types are packed data, not colour.
+	if (components === 4 && attrib?.normalized && fraction01 > 0.95 && isByteType(attrib?.type)) {
+		return Semantic.COLOR_0;
+	}
 	if (components === 4 && allIntegral && !attrib?.normalized) return Semantic.JOINTS_0;
 	if (components === 4 && fraction01 > 0.95 && !allIntegral) return Semantic.WEIGHTS_0;
 
@@ -347,9 +358,18 @@ export function resolveSemantic(name, shaderMap, data, attrib) {
 	if (fromShader) return { semantic: fromShader, tier: 1 };
 
 	const fromData = inferFromData(data, attrib);
-	if (fromData) return { semantic: fromData, tier: 2 };
-
 	const fromName = byName(name);
+
+	// Structural inference normally outranks the name table, because minified
+	// engines name things arbitrarily. POSITION is the exception, and the
+	// asymmetry is the reason: a draw whose position is mistaken for something
+	// else is discarded whole, whereas a mislabelled colour costs one attribute.
+	// So when the declared name is a recognised position spelling, it wins.
+	if (fromName === Semantic.POSITION && fromData !== Semantic.POSITION) {
+		return { semantic: Semantic.POSITION, tier: 3 };
+	}
+
+	if (fromData) return { semantic: fromData, tier: 2 };
 	if (fromName) return { semantic: fromName, tier: 3 };
 
 	return { semantic: null, tier: 0 };
@@ -357,7 +377,77 @@ export function resolveSemantic(name, shaderMap, data, attrib) {
 
 export { byName as semanticFromName };
 
+/**
+ * Last-resort pick of which attribute is the position.
+ *
+ * A draw with no POSITION is discarded entirely, so when every tier has had its
+ * say and none of them produced one, guessing is strictly better than throwing
+ * the geometry away — the mesh is unusable either way if the guess is wrong, and
+ * correct if it is right.
+ *
+ * Ranking, strongest signal first: attribute location 0 (essentially universal
+ * for position), a position-ish name, and a component count that can describe a
+ * point. Anything already claimed by a stronger semantic is left alone.
+ *
+ * @param {Array<{name: string, loc: number, semantic: string|null, components: number}>} candidates
+ * @returns {object|null} the entry to reassign, or null when nothing is plausible
+ */
+export function choosePositionFallback(candidates) {
+	let best = null;
+	let bestScore = 0;
+
+	for (const candidate of candidates) {
+		if (candidate.semantic === Semantic.POSITION) return null;
+		// Joints and weights are never a position, and reassigning a UV would
+		// produce flat geometry rather than a recognisable model.
+		if (candidate.semantic === Semantic.JOINTS_0 || candidate.semantic === Semantic.WEIGHTS_0) continue;
+		if (candidate.components < 2) continue;
+
+		let score = 0;
+		if (candidate.loc === 0) score += 4;
+		if (/vert|pos|xyz/i.test(candidate.name)) score += 4;
+		if (candidate.components >= 3) score += 2;
+		if (candidate.semantic === null) score += 1;
+
+		if (score > bestScore) {
+			bestScore = score;
+			best = candidate;
+		}
+	}
+
+	// A bare "it has three components" is not evidence; require a real signal.
+	return bestScore >= 4 ? best : null;
+}
+
 // ------------------------------------------------------- quantization decode
+
+/**
+ * Decode uniform spellings, for when the shader source is unavailable.
+ *
+ * `findPositionDecode` reads the multiply-add out of the shader itself, which is
+ * the right way round — but it needs the source, and a program whose source was
+ * never observed still has its uniforms exposed through reflection. Falling back
+ * to names recovers the decode for engines that ship a consistent vocabulary;
+ * Sketchfab's `uQVS`/`uQVT` (quantized-vertex scale/translate) is the case this
+ * was written against, where losing the decode leaves every mesh crushed into
+ * the unit cube.
+ */
+const DECODE_SCALE_NAMES = /^u?(qvs|quantscale|quantizationscale|posscale|positionscale|decodescale|dequantscale)$/i;
+const DECODE_OFFSET_NAMES = /^u?(qvt|quanttranslate|quantoffset|quantizationoffset|posoffset|positionoffset|decodeoffset|dequantoffset)$/i;
+
+/**
+ * @param {Array<{name: string}>} vectorUniformNames vec3/vec4 uniform names
+ * @returns {{scale: string, offset: string}|null}
+ */
+export function findDecodeByName(vectorUniformNames) {
+	let scale = null;
+	let offset = null;
+	for (const name of vectorUniformNames) {
+		if (!scale && DECODE_SCALE_NAMES.test(name)) scale = name;
+		if (!offset && DECODE_OFFSET_NAMES.test(name)) offset = name;
+	}
+	return scale && offset ? { scale, offset } : null;
+}
 
 /**
  * Find the scale/offset uniforms that expand a quantized position.

@@ -134,9 +134,9 @@ export const SETTINGS = {
 	unflipTextures: {
 		group: 'Textures',
 		type: 'bool',
-		default: true,
-		label: 'Unflip textures',
-		help: 'GL images have a bottom-left origin; unflipping matches the convention every DCC tool expects.',
+		default: false,
+		label: 'Flip textures vertically',
+		help: 'Off is correct for almost every page, and is the default for that reason. The two vertical flips involved already cancel: readPixels returns rows bottom-up, so writing them straight into a PNG puts GL\'s V=0 on the image\'s top row — which is exactly where glTF expects it. Flipping again scrambles every UV, which on an atlased model looks like the texture was shuffled. Turn this on only for a page that uploads with UNPACK_FLIP_Y_WEBGL.',
 	},
 	textureReadback: {
 		group: 'Textures',

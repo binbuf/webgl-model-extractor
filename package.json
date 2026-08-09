@@ -10,10 +10,13 @@
     "test": "node --test test/unit.test.mjs",
     "test:e2e": "playwright test",
     "test:all": "npm run build && npm test && npm run test:e2e",
+    "rip": "node test/harness/rip.mjs",
+    "verify": "node test/harness/verify.mjs",
     "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\""
   },
   "devDependencies": {
     "@playwright/test": "^1.62.1",
-    "esbuild": "^0.25.0"
+    "esbuild": "^0.25.0",
+    "gltf-validator": "^2.0.0-dev.3.10"
   }
 }

@@ -29,14 +29,26 @@ const PROJECTION_NAMES = new Set([
 	'uprojectionmat', 'p', 'up',
 ]);
 
+/**
+ * Matrices that place geometry somewhere other than its own object space.
+ *
+ * Split into model and view because a shader routinely declares both, and which
+ * one becomes the node transform is not interchangeable: a model matrix puts the
+ * object in the world, a modelView puts it in front of the camera.
+ */
+const MODEL_NAMES = new Set([
+	'modelmatrix', 'umodelmatrix', 'matrix_model', 'worldmatrix', 'uworldmatrix',
+	'world', 'uworld', 'objectmatrix', 'mmatrix', 'ummatrix',
+]);
+
 const VIEW_NAMES = new Set([
 	'modelviewmatrix', 'umodelviewmatrix', 'modelview', 'umodelview', 'mvmatrix',
 	'umvmatrix', 'viewmatrix', 'uviewmatrix', 'matrix_view', 'matrix_viewprojection',
 	'modelviewprojectionmatrix', 'umodelviewprojectionmatrix', 'mvpmatrix', 'umvpmatrix',
-	'matrix_model', 'modelmatrix', 'umodelmatrix', 'worldmatrix', 'uworldmatrix',
 ]);
 
 const IDENTITY4 = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+const IDENTITY3 = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
 
 /** The output we add to the shader and capture. */
 const CAPTURE_VARYING = 'wgr_capturedPosition';
@@ -85,7 +97,23 @@ export function isProjectionUniform(name) {
 }
 
 export function isViewUniform(name) {
-	return VIEW_NAMES.has(normalizeName(name));
+	const normalized = normalizeName(name);
+	return VIEW_NAMES.has(normalized) || MODEL_NAMES.has(normalized);
+}
+
+export function isModelUniform(name) {
+	return MODEL_NAMES.has(normalizeName(name));
+}
+
+/**
+ * Normal matrices ride alongside the transforms and must be neutralised too.
+ *
+ * They do not move the position directly, but shaders that derive anything
+ * positional from them (billboarding, view-dependent offsets) would otherwise
+ * keep a camera term the rest of this is trying to remove.
+ */
+function isNormalMatrixUniform(name) {
+	return /normalmatrix$/.test(normalizeName(name));
 }
 
 // Note on how the draw is re-issued:
@@ -175,8 +203,23 @@ export class ShaderCapture {
 				}))
 				.filter(u => u.from && u.to);
 
-			const projection = relevant.find(u => u.type === gl.FLOAT_MAT4 && isProjectionUniform(u.name)) ?? null;
-			const view = relevant.find(u => u.type === gl.FLOAT_MAT4 && isViewUniform(u.name)) ?? null;
+			// Every camera-space matrix has to be neutralised, not just the first
+			// one found. Shaders commonly declare uModelMatrix *and*
+			// uModelViewMatrix; blanking only whichever appeared first left the
+			// other applied, so the "object space" positions came back still
+			// carrying the camera — a mesh flattened along the view direction that
+			// nonetheless looked like a plausible capture.
+			const neutralised = relevant.filter(u =>
+				u.type === gl.FLOAT_MAT4 && (isProjectionUniform(u.name) || isViewUniform(u.name))
+				|| isNormalMatrixUniform(u.name)
+			);
+
+			const projection = neutralised.find(u => isProjectionUniform(u.name)) ?? null;
+			// The node transform: a model matrix places the object in the world,
+			// which is what we want. A modelView only places it relative to the
+			// camera, so it is the fallback and is flagged as such.
+			const model = neutralised.find(u => isModelUniform(u.name)) ?? null;
+			const view = model ?? neutralised.find(u => isViewUniform(u.name)) ?? null;
 
 			// Without a camera matrix to neutralise, gl_Position is clip space —
 			// perspective-divided, view-dependent, and useless as geometry. It
@@ -186,12 +229,14 @@ export class ShaderCapture {
 				throw new Error('no projection or view uniform identified, so clip space could not be undone');
 			}
 
-			record = { program, uniforms: relevant, projection, view };
+			record = { program, uniforms: relevant, projection, view, neutralised, isModel: Boolean(model) };
 
 			log.info('geometry', 'shadow program linked for shader capture', {
 				uniforms: relevant.length,
 				projection: projection?.name ?? null,
-				view: view?.name ?? null,
+				transform: view?.name ?? null,
+				transformIsModel: Boolean(model),
+				neutralised: neutralised.map(u => u.name),
 			});
 		} catch (error) {
 			log.warn('geometry', 'could not build a shadow program; falling back to raw attributes:', error);
@@ -209,8 +254,9 @@ export class ShaderCapture {
 		for (const uniform of shadow.uniforms) {
 			// The camera is deliberately neutralised: the captured position must
 			// be the object's own, not its projected screen position.
-			if (uniform === shadow.projection || uniform === shadow.view) {
-				gl.uniformMatrix4fv(uniform.to, false, IDENTITY4);
+			if (shadow.neutralised.includes(uniform)) {
+				if (uniform.type === gl.FLOAT_MAT4) gl.uniformMatrix4fv(uniform.to, false, IDENTITY4);
+				else if (uniform.type === gl.FLOAT_MAT3) gl.uniformMatrix3fv(uniform.to, false, IDENTITY3);
 				continue;
 			}
 
@@ -365,7 +411,7 @@ export class ShaderCapture {
 				return null;
 			}
 
-			return { positions, vertexCount: outputVertices, viewMatrix };
+			return { positions, vertexCount: outputVertices, viewMatrix, isModel: shadow.isModel };
 		} catch (error) {
 			this.failures++;
 			log.warn('geometry', 'shader capture failed:', error);

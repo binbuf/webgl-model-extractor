@@ -91,7 +91,17 @@ export class Scene {
 			t: material.textures ?? null,
 			c: material.baseColorFactor ?? null,
 		});
-		if (this._materialIndex.has(key)) return this._materialIndex.get(key);
+		if (this._materialIndex.has(key)) {
+			// Fill any slot the existing material left empty rather than returning it
+			// untouched. Two draws can agree on a key while one of them resolved a
+			// texture the other could not — a first-wins cache silently kept the
+			// poorer of the two.
+			const existing = this.materials[this._materialIndex.get(key)];
+			for (const [slot, image] of Object.entries(material.textures ?? {})) {
+				if (existing.textures[slot] === undefined) existing.textures[slot] = image;
+			}
+			return this._materialIndex.get(key);
+		}
 
 		const index = this.materials.length;
 		this.materials.push({

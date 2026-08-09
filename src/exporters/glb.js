@@ -118,7 +118,36 @@ function coerceAttribute(data, semantic, vertexCount) {
 		}
 	}
 
+	// glTF requires NORMAL and the xyz of TANGENT to be unit length, and the
+	// validator reports a violation *per vertex* — one encoding mistake upstream
+	// turns into hundreds of thousands of errors and an unopenable file. Whatever
+	// arrives here, it leaves normalised.
+	if (semantic === Semantic.NORMAL || semantic === Semantic.TANGENT) {
+		normalizeVectors(out, components);
+	}
+
 	return { array: out, components, componentType };
+}
+
+/** Normalise the first three components of each element, in place. */
+function normalizeVectors(array, components) {
+	for (let i = 0; i + 2 < array.length; i += components) {
+		const x = array[i];
+		const y = array[i + 1];
+		const z = array[i + 2];
+		const length = Math.sqrt(x * x + y * y + z * z);
+		if (length > 1e-6) {
+			array[i] = x / length;
+			array[i + 1] = y / length;
+			array[i + 2] = z / length;
+		} else {
+			// A zero-length normal is meaningless; any unit vector is better than
+			// an invalid one.
+			array[i] = 0;
+			array[i + 1] = 0;
+			array[i + 2] = 1;
+		}
+	}
 }
 
 function defaultFor(semantic, component) {
@@ -209,6 +238,10 @@ export function exportGLB(scene, { basename = 'rip', generator = 'WebGL Ripper' 
 			alphaMode: material.alphaMode,
 		};
 
+		// glTF defaults the cutoff to 0.5, but stating it keeps the intent visible
+		// to anyone editing the file, and MASK is meaningless without it.
+		if (material.alphaMode === 'MASK') entry.alphaCutoff = material.alphaCutoff ?? 0.5;
+
 		const normal = imageIndexMap.get(material.textures?.normal);
 		if (normal !== undefined) entry.normalTexture = { index: normal };
 
@@ -222,6 +255,18 @@ export function exportGLB(scene, { basename = 'rip', generator = 'WebGL Ripper' 
 				? material.emissiveFactor
 				: [1, 1, 1];
 		}
+
+		// Textures that were captured but could not be identified well enough to
+		// wire into a PBR slot. They are recorded rather than discarded: getting
+		// the pixels out of the page is the hard part, and a human can rewire an
+		// `extras` entry in seconds.
+		const extras = {};
+		for (const [slot, key] of Object.entries(material.textures ?? {})) {
+			if (!slot.startsWith('extra:')) continue;
+			const index = imageIndexMap.get(key);
+			if (index !== undefined) extras[slot.slice('extra:'.length)] = index;
+		}
+		if (Object.keys(extras).length) entry.extras = { unassignedTextures: extras };
 
 		json.materials.push(entry);
 		materialIndexMap.set(index, json.materials.length - 1);
@@ -268,18 +313,24 @@ export function exportGLB(scene, { basename = 'rip', generator = 'WebGL Ripper' 
 		const primitive = { attributes, mode: mesh.mode ?? PrimitiveMode.TRIANGLES };
 
 		if (mesh.indices && mesh.indices.length) {
-			// Drop indices that point past the vertices we actually captured.
+			// Drop indices that point past the vertices we actually captured —
+			// but whole primitives at a time. Dropping them individually shifts
+			// every later index into the wrong triangle, quietly rewriting the
+			// mesh into a shredded version of itself rather than losing one face.
 			const useShort = vertexCount <= 65535;
 			const Constructor = useShort ? Uint16Array : Uint32Array;
 			const indices = new Constructor(mesh.indices.length);
-			let written = 0;
-			for (let i = 0; i < mesh.indices.length; i++) {
-				const value = mesh.indices[i];
-				if (value < vertexCount) indices[written++] = value;
-			}
-			// Preserve whole primitives only.
 			const perPrimitive = primitive.mode === PrimitiveMode.TRIANGLES ? 3 : 1;
-			written -= written % perPrimitive;
+			let written = 0;
+
+			for (let i = 0; i + perPrimitive <= mesh.indices.length; i += perPrimitive) {
+				let valid = true;
+				for (let c = 0; c < perPrimitive; c++) {
+					if (mesh.indices[i + c] >= vertexCount) { valid = false; break; }
+				}
+				if (!valid) continue;
+				for (let c = 0; c < perPrimitive; c++) indices[written++] = mesh.indices[i + c];
+			}
 
 			if (written > 0) {
 				const slice = indices.subarray(0, written);

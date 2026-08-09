@@ -12,10 +12,11 @@ import { Scene, Semantic, PrimitiveMode } from '../src/shared/ir.js';
 import { exportGLB } from '../src/exporters/glb.js';
 import { exportOBJ } from '../src/exporters/obj.js';
 import { crc32 } from '../src/exporters/zip.js';
-import { extractAttribute, extractIndices, decodeHalf, GLType } from '../src/main/gl/geometry.js';
-import { analyzeShaders, resolveSemantic, inferFromData } from '../src/main/gl/semantics.js';
+import { extractAttribute, extractIndices, decodeHalf, GLType, compactIndexedMesh, decodeOctahedralNormals } from '../src/main/gl/geometry.js';
+import { analyzeShaders, resolveSemantic, inferFromData, choosePositionFallback, findDecodeByName } from '../src/main/gl/semantics.js';
 import { compactSkin, looksLikeBoneMatrixUniform } from '../src/main/gl/skinning.js';
-import { slotForUniform } from '../src/main/gl/materials.js';
+import { slotForUniform, classifyTexture, classifyAlpha, readColorSwatch } from '../src/main/gl/materials.js';
+import { isBlank } from '../src/main/gl/textures.js';
 import { decodeVertexAttribute, describeFormat, topologyToMode } from '../src/main/gpu/formats.js';
 import { analyzeWGSL, semanticFromFormat } from '../src/main/gpu/wgsl.js';
 import { coerce, DEFAULTS } from '../src/shared/settings.js';
@@ -644,4 +645,303 @@ test('settings: numeric select values survive string round-tripping', () => {
 
 test('zip: crc32 matches the known reference value', () => {
 	assert.equal(crc32(new TextEncoder().encode('123456789')), 0xcbf43926);
+});
+
+/** Split an exported GLB into its JSON document and binary chunk. */
+function parseGLB(bytes) {
+	const buffer = Uint8Array.from(bytes);
+	const view = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+	const jsonLength = view.getUint32(12, true);
+	const json = JSON.parse(new TextDecoder().decode(buffer.subarray(20, 20 + jsonLength)));
+	const binOffset = 20 + jsonLength;
+	const binLength = view.getUint32(binOffset, true);
+	return { json, bin: buffer.subarray(binOffset + 8, binOffset + 8 + binLength) };
+}
+
+// ------------------------------------------------- regressions from real rips
+//
+// Every test below was written against a specific failure observed capturing a
+// real Sketchfab model, and each one was silent: the capture succeeded, the
+// file validated, and the result was wrong.
+
+test('semantics: a quantized position is not mistaken for a vertex colour', () => {
+	// 4 x UNSIGNED_SHORT normalized is how Sketchfab stores positions. Any
+	// normalized integer lands in 0..1 once un-normalized, so the old colour rule
+	// matched it, POSITION went missing and the whole draw was discarded.
+	const packed = new Float32Array(64 * 4);
+	for (let i = 0; i < 64; i++) {
+		packed[i * 4 + 0] = 0.1 + i * 0.001;
+		packed[i * 4 + 1] = 0.4 + i * 0.002;
+		packed[i * 4 + 2] = 0.7 - i * 0.001;
+		packed[i * 4 + 3] = 1;
+	}
+	const attrib = { type: GLType.UNSIGNED_SHORT, normalized: true, size: 4 };
+	assert.notEqual(
+		inferFromData({ array: packed, components: 4 }, attrib),
+		Semantic.COLOR_0,
+		'wide normalized integers are packed data, not colour'
+	);
+
+	// A real vertex colour — 4 x UNSIGNED_BYTE — must still be recognised.
+	assert.equal(
+		inferFromData({ array: packed, components: 4 }, { type: GLType.UNSIGNED_BYTE, normalized: true, size: 4 }),
+		Semantic.COLOR_0
+	);
+});
+
+test('semantics: a name that says POSITION outranks a structural guess', () => {
+	const packed = new Float32Array(32 * 4).fill(0.5);
+	const attrib = { type: GLType.UNSIGNED_SHORT, normalized: true, size: 4 };
+	const resolved = resolveSemantic('Vertex', new Map(), { array: packed, components: 4 }, attrib);
+	assert.equal(resolved.semantic, Semantic.POSITION);
+});
+
+test('semantics: a draw with no POSITION falls back to the likeliest attribute', () => {
+	const chosen = choosePositionFallback([
+		{ name: 'Vertex', loc: 0, semantic: Semantic.COLOR_0, components: 4 },
+		{ name: 'TexCoord0', loc: 1, semantic: Semantic.TEXCOORD_0, components: 2 },
+	]);
+	assert.equal(chosen?.name, 'Vertex');
+
+	// Nothing plausible: better to skip than to invent geometry.
+	assert.equal(choosePositionFallback([
+		{ name: 'weights', loc: 3, semantic: Semantic.WEIGHTS_0, components: 4 },
+	]), null);
+
+	// Already has one; nothing to do.
+	assert.equal(choosePositionFallback([
+		{ name: 'a', loc: 0, semantic: Semantic.POSITION, components: 3 },
+	]), null);
+});
+
+test('semantics: decode uniforms are found by name when there is no shader source', () => {
+	assert.deepEqual(findDecodeByName(['uQVS', 'uQVT', 'uHalton']), { scale: 'uQVS', offset: 'uQVT' });
+	assert.equal(findDecodeByName(['uHalton', 'uNearFar']), null);
+});
+
+test('geometry: octahedral normals expand to unit vectors', () => {
+	// Two components cannot be a direction; they are an octahedral projection.
+	const encoded = new Float32Array([0, 0, 1, 0, 0, -1, 0.5, 0.5, -0.5, 0.5]);
+	const { array, components } = decodeOctahedralNormals({ array: encoded, components: 2 });
+
+	assert.equal(components, 3);
+	assert.equal(array.length, 15);
+	for (let i = 0; i < 5; i++) {
+		const length = Math.hypot(array[i * 3], array[i * 3 + 1], array[i * 3 + 2]);
+		assert.ok(Math.abs(length - 1) < 1e-5, `normal ${i} must be unit length, got ${length}`);
+	}
+	// (0,0) is the +Z pole.
+	assert.ok(Math.abs(array[2] - 1) < 1e-6);
+});
+
+test('geometry: compaction drops unreferenced vertices and renumbers indices', () => {
+	// Vertices 1 and 3 are never referenced — the shape of a draw reading a small
+	// range out of a large shared buffer, measured at 37.7% waste on a real rip.
+	const attributes = {
+		POSITION: { array: new Float32Array([0,0,0, 9,9,9, 1,1,1, 8,8,8, 2,2,2]), components: 3 },
+		TEXCOORD_0: { array: new Float32Array([0,0, 9,9, 1,1, 8,8, 2,2]), components: 2 },
+	};
+	const indices = new Uint32Array([0, 2, 4]);
+
+	const result = compactIndexedMesh(attributes, indices);
+
+	assert.equal(result.removed, 2);
+	assert.deepEqual(Array.from(result.indices), [0, 1, 2]);
+	assert.deepEqual(Array.from(result.attributes.POSITION.array), [0,0,0, 1,1,1, 2,2,2]);
+	assert.deepEqual(Array.from(result.attributes.TEXCOORD_0.array), [0,0, 1,1, 2,2]);
+});
+
+test('geometry: compaction leaves a fully referenced mesh untouched', () => {
+	const attributes = { POSITION: { array: new Float32Array([0,0,0, 1,1,1, 2,2,2]), components: 3 } };
+	const indices = new Uint32Array([0, 1, 2]);
+	const result = compactIndexedMesh(attributes, indices);
+	assert.equal(result.removed, 0);
+	assert.equal(result.attributes, attributes, 'no copy when there is nothing to drop');
+});
+
+test('glb: out-of-range indices drop whole triangles, not single indices', () => {
+	// Dropping them individually shifts every later index into the wrong triangle,
+	// quietly shredding the mesh instead of losing one face.
+	const scene = new Scene();
+	const mesh = scene.addMesh({
+		name: 'partial',
+		attributes: { [Semantic.POSITION]: { array: new Float32Array([0,0,0, 1,0,0, 0,1,0]), components: 3 } },
+		// Second triangle references vertex 7, which does not exist.
+		indices: new Uint32Array([0, 1, 2, 0, 7, 2]),
+	});
+	scene.addNode({ name: 'n', mesh });
+
+	const { json, bin } = parseGLB(exportGLB(scene, { basename: 'x' }).files[0].data);
+	const accessor = json.accessors[json.meshes[0].primitives[0].indices];
+	assert.equal(accessor.count, 3, 'the whole bad triangle goes, and only it');
+
+	const view = json.bufferViews[accessor.bufferView];
+	const offset = (view.byteOffset ?? 0) + (accessor.byteOffset ?? 0);
+	const indices = new Uint16Array(bin.buffer.slice(bin.byteOffset + offset, bin.byteOffset + offset + 6));
+	assert.deepEqual(Array.from(indices), [0, 1, 2]);
+});
+
+test('glb: normals are written unit length whatever arrives', () => {
+	// The Khronos validator reports non-unit normals once per vertex; one bad
+	// encoding upstream produced 455,098 errors on a real capture.
+	const scene = new Scene();
+	const mesh = scene.addMesh({
+		name: 'm',
+		attributes: {
+			[Semantic.POSITION]: { array: new Float32Array([0,0,0, 1,0,0, 0,1,0]), components: 3 },
+			[Semantic.NORMAL]: { array: new Float32Array([0,0,0, 3,0,0, 0.5,0.5,0]), components: 3 },
+		},
+	});
+	scene.addNode({ name: 'n', mesh });
+
+	const { json, bin } = parseGLB(exportGLB(scene, { basename: 'x' }).files[0].data);
+	const accessor = json.accessors[json.meshes[0].primitives[0].attributes.NORMAL];
+	const view = json.bufferViews[accessor.bufferView];
+	const offset = (view.byteOffset ?? 0) + (accessor.byteOffset ?? 0);
+	const normals = new Float32Array(bin.buffer.slice(bin.byteOffset + offset, bin.byteOffset + offset + 36));
+
+	for (let i = 0; i < 3; i++) {
+		const length = Math.hypot(normals[i * 3], normals[i * 3 + 1], normals[i * 3 + 2]);
+		assert.ok(Math.abs(length - 1) < 1e-5, `normal ${i} length was ${length}`);
+	}
+});
+
+test('materials: an unlabelled texture is classified by its pixels', () => {
+	const make = (r, g, b, a = 255) => {
+		const pixels = new Uint8Array(64 * 64 * 4);
+		for (let i = 0; i < pixels.length; i += 4) {
+			pixels[i] = r; pixels[i + 1] = g; pixels[i + 2] = b; pixels[i + 3] = a;
+		}
+		return pixels;
+	};
+
+	assert.equal(classifyTexture(make(128, 128, 255)).slot, 'normal', 'flat tangent-space normal');
+	assert.equal(classifyTexture(make(90, 90, 90)).slot, 'metallicRoughness', 'greyscale is a data map');
+	assert.equal(classifyTexture(make(220, 120, 40)).slot, 'baseColor', 'saturated colour is albedo');
+	// Atlas padding must not decide the answer.
+	assert.equal(classifyTexture(make(255, 255, 255)).slot, 'baseColor', 'blank padding is never confidently typed');
+
+	// Alpha zero is a legitimate value in a data map, not a reason to ignore the
+	// pixel. Skipping these discarded 97% of a real Sketchfab normal map.
+	assert.equal(classifyTexture(make(128, 128, 255, 0)).slot, 'normal', 'alpha zero does not hide a normal map');
+});
+
+test('materials: a packed two-channel normal map is recognised without blue dominance', () => {
+	const SIZE = 64;
+	const packed = new Uint8Array(SIZE * SIZE * 4);
+	const grey = new Uint8Array(SIZE * SIZE * 4);
+
+	for (let y = 0; y < SIZE; y++) {
+		for (let x = 0; x < SIZE; x++) {
+			const i = (y * SIZE + x) * 4;
+
+			// BC5/DXT5nm-style: X and Y live in two arbitrary channels centred on
+			// 128, the others are constant. Nothing here is blue-dominant. Smooth,
+			// because real surface detail is.
+			packed[i] = 94;                                                    // constant
+			packed[i + 1] = Math.round(128 + 100 * Math.sin(x / 9));           // X
+			packed[i + 2] = Math.round(128 + 100 * Math.cos(y / 11));          // Y
+			packed[i + 3] = 128;                                               // constant
+
+			// A varying greyscale map also lands inside the unit disk, so the disk
+			// test alone would misfile it. Its channels are perfectly correlated.
+			const v = Math.round(128 + 100 * Math.sin((x + y) / 13));
+			grey[i] = grey[i + 1] = grey[i + 2] = v;
+			grey[i + 3] = 255;
+		}
+	}
+
+	assert.equal(classifyTexture(packed, SIZE).slot, 'normal', 'X/Y in two channels is a normal map');
+	assert.notEqual(classifyTexture(grey, SIZE).slot, 'normal', 'a varying grey map is not a normal map');
+});
+
+test('materials: an incoherent readback is never filed into a PBR slot', () => {
+	// Uncorrelated noise centred on 128 satisfies every statistical test for a
+	// packed normal map — unit disk, zero correlation, centred channels. Only
+	// spatial coherence separates it from real surface detail, and a real capture
+	// produced exactly this and shaded the model through it.
+	const SIZE = 64;
+	let seed = 1;
+	const random = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+
+	const noise = new Uint8Array(SIZE * SIZE * 4);
+	for (let i = 0; i < noise.length; i += 4) {
+		let x, y;
+		do { x = random() * 2 - 1; y = random() * 2 - 1; } while (x * x + y * y > 1);
+		noise[i] = 94;
+		noise[i + 1] = Math.round(128 + 127 * x);
+		noise[i + 2] = Math.round(128 + 127 * y);
+		noise[i + 3] = 128;
+	}
+
+	// Statistics alone find this convincing, which is the whole problem.
+	assert.equal(classifyTexture(noise).slot, 'normal', 'the shape alone is indistinguishable');
+
+	// Given the width, coherence is checked and the noise is refused.
+	const classified = classifyTexture(noise, SIZE);
+	assert.equal(classified.slot, 'baseColor', 'incoherent pixels earn no PBR slot');
+	assert.equal(classified.confidence, 0, 'and no confidence');
+});
+
+test('materials: alpha is read as coverage only when something is actually cut away', () => {
+	const SIZE = 64;
+	const build = alphaAt => {
+		const pixels = new Uint8Array(SIZE * SIZE * 4);
+		for (let i = 0, n = 0; i < pixels.length; i += 4, n++) {
+			pixels[i] = 200; pixels[i + 1] = 180; pixels[i + 2] = 160;
+			pixels[i + 3] = alphaAt(n);
+		}
+		return pixels;
+	};
+
+	// A packed normal map keeps X in alpha: mid-range, never reaching either end.
+	// This is the case that must NOT turn a model transparent.
+	const packedData = build(n => 40 + (n * 7) % 180);
+	assert.equal(classifyAlpha(packedData), 'OPAQUE', 'a mid-range data channel is not coverage');
+
+	assert.equal(classifyAlpha(build(() => 255)), 'OPAQUE', 'fully opaque');
+
+	// Hair cards and eyelashes: hard cutout, thin antialiased fringe.
+	const cutout = build(n => (n % 5 === 0 ? 0 : (n % 97 === 0 ? 128 : 255)));
+	assert.equal(classifyAlpha(cutout), 'MASK', 'a bimodal cutout is a mask');
+
+	// Broad partial coverage is real blending.
+	const glass = build(n => (n % 3 === 0 ? 0 : 90 + (n % 60)));
+	assert.equal(classifyAlpha(glass), 'BLEND', 'broad partial coverage blends');
+});
+
+test('materials: a tiny constant-colour texture becomes a factor, not an image', () => {
+	// Sketchfab uploads a flat material colour as a 4x1 texture and leaves the
+	// padding black. Sampled with the mesh's own UVs, that padding covers most of
+	// the surface — which is how a white shoe exports as a black one.
+	const swatch = new Uint8Array([245, 245, 245, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255]);
+	const colour = readColorSwatch(swatch, 4, 1);
+
+	assert.ok(colour, 'a 4x1 texture is a colour swatch');
+	// sRGB 245 is linear ~0.90, not 0.96 — skipping the conversion reads too bright.
+	assert.ok(Math.abs(colour[0] - 0.9046) < 0.01, `expected linear ~0.905, got ${colour[0]}`);
+	assert.equal(colour[3], 1);
+
+	// A real image is left alone however uniform it looks.
+	assert.equal(readColorSwatch(new Uint8Array(64 * 64 * 4).fill(200), 64, 64), null);
+});
+
+test('textures: isBlank only rejects a uniform image, not a zero alpha channel', () => {
+	const fill = (r, g, b, a) => {
+		const pixels = new Uint8Array(16 * 16 * 4);
+		for (let i = 0; i < pixels.length; i += 4) {
+			pixels[i] = r; pixels[i + 1] = g; pixels[i + 2] = b; pixels[i + 3] = a;
+		}
+		return pixels;
+	};
+
+	assert.equal(isBlank(fill(0, 0, 0, 0)), true, 'an all-zero read is blank');
+	assert.equal(isBlank(fill(12, 34, 56, 255)), true, 'a uniform image carries no information');
+
+	// The case that used to be destroyed: real RGB content, alpha zero throughout.
+	const packed = fill(0, 0, 0, 0);
+	for (let i = 0; i < packed.length; i += 4) {
+		packed[i] = i % 251; packed[i + 1] = 128; packed[i + 2] = (i * 7) % 253;
+	}
+	assert.equal(isBlank(packed), false, 'a data map with zero alpha is not blank');
 });

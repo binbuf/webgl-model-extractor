@@ -12,10 +12,23 @@ import { Semantic, PrimitiveMode } from '../../shared/ir.js';
 import { GLState } from './state.js';
 import { TextureReader } from './textures.js';
 import { TextureCollector, extractMaterial } from './materials.js';
-import { extractAttribute, extractIndices, maxIndex, GLType } from './geometry.js';
-import { analyzeShaders, resolveSemantic, findPositionDecode } from './semantics.js';
+import { extractAttribute, extractIndices, maxIndex, GLType, GL_TYPE_NAMES, decodeOctahedralNormals, compactIndexedMesh } from './geometry.js';
+import { analyzeShaders, resolveSemantic, findPositionDecode, choosePositionFallback, findDecodeByName } from './semantics.js';
 import { readBoneMatrices, compactSkin } from './skinning.js';
 import { ShaderCapture } from './transformfeedback.js';
+
+/** Loggable view of an attribute resolution; the raw entry holds typed arrays. */
+function summarise(entry) {
+	return {
+		name: entry.name,
+		loc: entry.loc,
+		semantic: entry.semantic ?? 'unresolved',
+		tier: entry.tier,
+		components: entry.components,
+		glType: entry.glType,
+		normalized: entry.normalized,
+	};
+}
 
 /** Uniform names that carry an object's world transform, by engine convention. */
 const MODEL_MATRIX_NAMES = new Set([
@@ -70,6 +83,7 @@ export class GLRipper {
 			skippedImplausible: 0, decodedDraws: 0, shaderCaptured: 0, unknownAttributes: new Set(),
 			attributesDisabled: new Set(), attributesWithoutBuffer: new Set(),
 			attributesUnreadable: new Set(), semanticsCaptured: new Set(),
+			misresolved: new Set(), positionFallbacks: new Set(), verticesCompacted: 0,
 		};
 
 		this._install();
@@ -81,7 +95,7 @@ export class GLRipper {
 		this.settings = settings;
 		this.armed = true;
 		this.clearCount = 0;
-		log.debug('capture', 'ripper armed');
+		log.trace('capture', 'ripper armed');
 	}
 
 	cancel() {
@@ -107,8 +121,12 @@ export class GLRipper {
 			skippedImplausible: 0, decodedDraws: 0, shaderCaptured: 0, unknownAttributes: new Set(),
 			attributesDisabled: new Set(), attributesWithoutBuffer: new Set(),
 			attributesUnreadable: new Set(), semanticsCaptured: new Set(),
+			misresolved: new Set(), positionFallbacks: new Set(), verticesCompacted: 0,
 		};
-		log.info('capture', 'frame capture started');
+		// Trace, not info: an armed capture re-opens a frame on every animation
+		// frame until one produces draws, so at info this alone evicted the entire
+		// diagnostic ring within seconds on an idle page.
+		log.trace('capture', 'frame capture started');
 	}
 
 	endFrame() {
@@ -125,6 +143,8 @@ export class GLRipper {
 				attributesDisabled: [...this.stats.attributesDisabled],
 				attributesWithoutBuffer: [...this.stats.attributesWithoutBuffer],
 				attributesUnreadable: [...this.stats.attributesUnreadable],
+				misresolved: [...this.stats.misresolved],
+				positionFallbacks: [...this.stats.positionFallbacks],
 				texturesPending: this.collector?.pendingCount ?? 0,
 				texturesSkipped: this.collector?.skipped ?? 0,
 				samplersWithoutTexture: this.collector?.samplersWithoutTexture ?? 0,
@@ -142,7 +162,13 @@ export class GLRipper {
 		this.bufferCache.clear();
 		this.collector = null;
 
-		log.info('capture', `frame capture finished: ${result.draws.length} usable draws`, result.stats);
+		// Same reasoning: a frame that captured nothing is the common case while
+		// waiting, and only the one that did is worth keeping.
+		if (result.draws.length) {
+			log.info('capture', `frame capture finished: ${result.draws.length} usable draws`, result.stats);
+		} else {
+			log.trace('capture', 'frame capture finished with no draws', result.stats);
+		}
 		this.onFrameCaptured(result, this);
 		return result;
 	}
@@ -196,7 +222,9 @@ export class GLRipper {
 			uniforms.filter(u => u.type === gl.FLOAT_VEC3 || u.type === gl.FLOAT_VEC4)
 				.map(u => u.name.replace(/\[\d*\]$/, ''))
 		);
-		const decodeNames = findPositionDecode(sources?.vertex, vectorUniforms);
+		// Dataflow first; names only when there is no source to read.
+		const decodeNames = findPositionDecode(sources?.vertex, vectorUniforms)
+			?? findDecodeByName(vectorUniforms);
 		let decode = null;
 		if (decodeNames) {
 			try {
@@ -215,6 +243,15 @@ export class GLRipper {
 			log.debug('geometry', 'shader analysis identified:', Object.fromEntries(semantics));
 		} else if (sources?.vertex) {
 			log.debug('geometry', 'shader analysis found nothing; falling back to heuristics');
+		} else {
+			// Losing the source costs all three of the things that make a capture
+			// work — tier-1 semantics, shader capture and quantization decode — and
+			// it used to log nothing at all, so a program that fell back to pure
+			// guesswork was indistinguishable from one that did not need to.
+			log.warn('geometry', 'no vertex shader source for this program; tier-1 semantics, shader capture and decode detection are all unavailable', {
+				attributes: attributes.map(a => a.name),
+				uniformNames: uniforms.map(u => u.name).slice(0, 40),
+			});
 		}
 
 		info = { attributes, uniforms, semantics, decode };
@@ -334,6 +371,15 @@ export class GLRipper {
 		// Identity, not shape: two meshes sharing a vertex layout are still two
 		// meshes. Keying on counts alone merged them into one.
 		const dedupeParts = [mode];
+		/**
+		 * Identity of the geometry alone, independent of the program that drew it,
+		 * so a depth prepass and the shaded pass over one mesh can be recognised as
+		 * the same object. It must still name the *vertex* buffer: two different
+		 * meshes drawn through one shared index buffer are not the same geometry,
+		 * and keying on indices alone merged them.
+		 */
+		let indexKey = null;
+		let positionKey = null;
 
 		if (indexType !== undefined && indexType !== null) {
 			const indexBuffer = gl.getParameter(gl.ELEMENT_ARRAY_BUFFER_BINDING);
@@ -354,8 +400,10 @@ export class GLRipper {
 			}
 
 			dedupeParts.push(`i:${this.state.bufferId(indexBuffer)}:${indexByteOffset ?? 0}:${count}:${indexType}`);
+			indexKey = `i:${this.state.bufferId(indexBuffer)}:${indexByteOffset ?? 0}:${count}:${indexType}`;
 		} else {
 			dedupeParts.push(`a:${vertexFirst}:${vertexCount}`);
+			indexKey = `a:${vertexFirst}:${vertexCount}`;
 		}
 
 		if (vertexCount <= 0) return;
@@ -364,6 +412,8 @@ export class GLRipper {
 		const attributes = {};
 		const sourceTypes = {};
 		const instanceAttributes = [];
+		/** Per-attribute resolution, kept so a "no position" draw can explain itself. */
+		const resolution = [];
 
 		for (const attribute of info.attributes) {
 			const live = this.state.getAttribState(attribute.loc);
@@ -397,6 +447,18 @@ export class GLRipper {
 
 			const { semantic, tier } = resolveSemantic(attribute.name, info.semantics, data, live);
 
+			resolution.push({
+				name: attribute.name,
+				loc: attribute.loc,
+				semantic: semantic ?? null,
+				tier,
+				components: live.size,
+				glType: GL_TYPE_NAMES[live.type] ?? live.type,
+				normalized: Boolean(live.normalized),
+				data,
+				live,
+			});
+
 			if (!semantic) {
 				this.stats.unknownAttributes.add(attribute.name);
 				log.trace('geometry', `unidentified attribute "${attribute.name}" (${live.size} x type ${live.type})`);
@@ -404,7 +466,14 @@ export class GLRipper {
 			}
 			if (attributes[semantic]) continue;
 
-			attributes[semantic] = data;
+			// A two-component normal is octahedron-encoded, not a direction; it has
+			// to be expanded before anything downstream can use it.
+			attributes[semantic] = semantic === Semantic.NORMAL && data.components === 2
+				? decodeOctahedralNormals(data)
+				: data;
+			if (semantic === Semantic.POSITION) {
+				positionKey = `${this.state.bufferId(live.buffer)}:${live.offset}:${live.stride}:${live.type}`;
+			}
 			this.stats.semanticsCaptured.add(semantic);
 			sourceTypes[semantic] = {
 				glType: live.type,
@@ -421,9 +490,38 @@ export class GLRipper {
 			}
 		}
 
-		const position = attributes[Semantic.POSITION];
+		let position = attributes[Semantic.POSITION];
+
+		if (!position) {
+			// Rather than discard the draw, take the most position-like attribute
+			// there is. A wrong guess is no worse than the alternative, which is
+			// losing the mesh, its UVs and its material outright.
+			const fallback = choosePositionFallback(resolution);
+			if (fallback) {
+				if (fallback.semantic) delete attributes[fallback.semantic];
+				attributes[Semantic.POSITION] = fallback.data;
+				sourceTypes[Semantic.POSITION] = {
+					glType: fallback.live.type,
+					normalized: Boolean(fallback.live.normalized),
+					components: fallback.live.size,
+					stride: fallback.live.stride,
+				};
+				position = fallback.data;
+				positionKey = `${this.state.bufferId(fallback.live.buffer)}:${fallback.live.offset}:${fallback.live.stride}:${fallback.live.type}`;
+				this.stats.positionFallbacks.add(`${fallback.name} (was ${fallback.semantic ?? 'unresolved'})`);
+				log.warn('geometry', `no attribute resolved to POSITION; using "${fallback.name}" instead`, resolution.map(summarise));
+			}
+		}
+
 		if (!position) {
 			this.stats.skippedNoPosition++;
+			// The interesting case is not "nothing resolved" — that is already
+			// counted as an unknown attribute — but "everything resolved, just
+			// never to POSITION", which is what happens when a quantized position
+			// is mistaken for something else. Without this the draw vanishes with
+			// no trace of what it looked like.
+			for (const entry of resolution) this.stats.misresolved.add(`${entry.name}->${entry.semantic ?? 'unresolved'}`);
+			log.debug('geometry', 'draw skipped: no attribute resolved to POSITION', resolution.map(summarise));
 			return;
 		}
 
@@ -470,7 +568,7 @@ export class GLRipper {
 			// the same mesh.
 			dedupeKey = null;
 			shaderTransform = shaderResult.viewMatrix
-				? { matrix: shaderResult.viewMatrix, isModelView: true }
+				? { matrix: shaderResult.viewMatrix, isModelView: !shaderResult.isModel }
 				: null;
 
 			this.stats.shaderCaptured++;
@@ -523,14 +621,23 @@ export class GLRipper {
 			instanceMatrices = this._readInstanceTransforms(instanceAttributes, instanceCount);
 		}
 
+		// Trim vertices this draw never references before anything downstream has
+		// to carry them.
+		const compacted = compactIndexedMesh(attributes, indices);
+		if (compacted.removed) this.stats.verticesCompacted += compacted.removed;
+
 		this.stats.draws++;
 		this.draws.push({
 			mode,
-			attributes,
-			indices,
+			attributes: compacted.attributes,
+			indices: compacted.indices,
+			geometryKey: indexKey && positionKey ? `${indexKey}|p:${positionKey}` : null,
 			material,
 			transform,
 			skin,
+			// Back-face-only rendering is how a toon outline is drawn: the same mesh
+			// again, slightly fattened, with the front faces culled away.
+			cullsFrontFaces: this.state.cullEnabled && this.state.cullMode === gl.FRONT,
 			// Kept for the geometry report: a quantized mesh and a mis-transformed
 			// mesh both look wrong, but need opposite fixes, and the source
 			// attribute type plus the uniforms in play distinguish them.
@@ -620,6 +727,12 @@ export class GLRipper {
 
 			// --- shaders and programs
 			shaderSource: (_ctx, [shader, source]) => { state.setShaderSource(shader, source); },
+			// Recorded rather than read back at link time: getAttachedShaders does
+			// not reliably return the same JS wrappers that were passed to
+			// shaderSource, so matching on object identity lost the sources of whole
+			// programs. See GLState.linkProgram.
+			attachShader: (_ctx, [program, shader]) => { state.attachShader(program, shader); },
+			detachShader: (_ctx, [program, shader]) => { state.detachShader(program, shader); },
 			createShader: (ctx, args, original) => {
 				const shader = original.apply(ctx, args);
 				state.noteShaderType(shader, args[0]);
@@ -651,6 +764,26 @@ export class GLRipper {
 					state.noteTextureSize(width, height, { internalFormat });
 				}
 			},
+			// Array and 3D uploads were not watched at all, so a texture bound to
+			// either target had no recorded size and no layer count — the two things
+			// a readback needs before it can even be attempted.
+			texImage3D: (_ctx, [target, level, internalFormat, width, height, depth]) => {
+				if (level === 0) self._noteTex3D(target, width, height, depth, { internalFormat });
+			},
+			texStorage3D: (_ctx, [target, levels, internalFormat, width, height, depth]) => {
+				self._noteTex3D(target, width, height, depth, { levels, internalFormat, immutable: true });
+			},
+			compressedTexImage3D: (_ctx, [target, level, internalFormat, width, height, depth]) => {
+				if (level === 0) self._noteTex3D(target, width, height, depth, { internalFormat, compressed: true });
+			},
+
+			// --- rasterizer state
+			// Shadowed rather than queried at draw time: getParameter is a
+			// synchronous driver round trip and a frame has thousands of draws.
+			// Unlike attribute enables, face culling is global, not per-VAO.
+			enable: (_ctx, [cap]) => { if (cap === gl.CULL_FACE) state.cullEnabled = true; },
+			disable: (_ctx, [cap]) => { if (cap === gl.CULL_FACE) state.cullEnabled = false; },
+			cullFace: (_ctx, [mode]) => { state.cullMode = mode; },
 
 			// --- attribute state
 			// Enable state and pointers are per-VAO, so the VAO binding has to be
@@ -735,6 +868,22 @@ export class GLRipper {
 		if (width && height) {
 			this.state.noteTextureSize(width, height, { internalFormat: args[2], format: args[3], type: args[4] });
 		}
+	}
+
+	/**
+	 * Record an array or 3D upload against whatever is bound to that target.
+	 *
+	 * `depth` is the layer count for TEXTURE_2D_ARRAY and the slice count for
+	 * TEXTURE_3D; either way it is what a reader would have to iterate.
+	 */
+	_noteTex3D(target, width, height, depth, extra) {
+		const gl = this.gl;
+		if (target !== gl.TEXTURE_2D_ARRAY && target !== gl.TEXTURE_3D) return;
+		if (!(width > 0) || !(height > 0)) return;
+
+		const texture = this.state.boundTexture(target);
+		if (!texture) return;
+		this.state.noteTextureSizeFor(texture, width, height, { ...extra, depth: depth || 0, target });
 	}
 
 	_noteTexSubImage(args) {

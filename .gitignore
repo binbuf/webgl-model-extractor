@@ -4,3 +4,16 @@ test-results/
 playwright-report/
 *.log
 .DS_Store
+
+# Capture harness output: .glb files, diagnostics, Blender previews, scorecards
+artifacts/
+
+# Reference captures kept on disk for comparison, not in the repo.
+docs/reference/
+
+# Captured models and their reports, wherever they land. Every .glb in this
+# project is generated output and they run to tens of megabytes apiece — one
+# stray `git add -A` after a capture would otherwise commit ~100 MB.
+*.glb
+*.glb.preview.png
+*.glb.scorecard.json
