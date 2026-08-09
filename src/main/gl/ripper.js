@@ -68,6 +68,8 @@ export class GLRipper {
 		this.stats = {
 			draws: 0, skippedNoPosition: 0, skippedMode: 0, skippedScreenSpace: 0,
 			skippedImplausible: 0, decodedDraws: 0, shaderCaptured: 0, unknownAttributes: new Set(),
+			attributesDisabled: new Set(), attributesWithoutBuffer: new Set(),
+			attributesUnreadable: new Set(), semanticsCaptured: new Set(),
 		};
 
 		this._install();
@@ -103,6 +105,8 @@ export class GLRipper {
 		this.stats = {
 			draws: 0, skippedNoPosition: 0, skippedMode: 0, skippedScreenSpace: 0,
 			skippedImplausible: 0, decodedDraws: 0, shaderCaptured: 0, unknownAttributes: new Set(),
+			attributesDisabled: new Set(), attributesWithoutBuffer: new Set(),
+			attributesUnreadable: new Set(), semanticsCaptured: new Set(),
 		};
 		log.info('capture', 'frame capture started');
 	}
@@ -117,6 +121,10 @@ export class GLRipper {
 			stats: {
 				...this.stats,
 				unknownAttributes: [...this.stats.unknownAttributes],
+				semanticsCaptured: [...this.stats.semanticsCaptured],
+				attributesDisabled: [...this.stats.attributesDisabled],
+				attributesWithoutBuffer: [...this.stats.attributesWithoutBuffer],
+				attributesUnreadable: [...this.stats.attributesUnreadable],
 				texturesPending: this.collector?.pendingCount ?? 0,
 				texturesSkipped: this.collector?.skipped ?? 0,
 				samplersWithoutTexture: this.collector?.samplersWithoutTexture ?? 0,
@@ -359,7 +367,22 @@ export class GLRipper {
 
 		for (const attribute of info.attributes) {
 			const live = this.state.getAttribState(attribute.loc);
-			if (!live || !live.enabled || !live.buffer) continue;
+
+			// Silently skipping these hid a missing UV set entirely: the export
+			// simply had no TEXCOORD_0 and nothing said why. An attribute the
+			// shader declares but that carries no buffer is worth reporting.
+			if (!live) {
+				this.stats.attributesUnreadable.add(attribute.name);
+				continue;
+			}
+			if (!live.enabled) {
+				this.stats.attributesDisabled.add(attribute.name);
+				continue;
+			}
+			if (!live.buffer) {
+				this.stats.attributesWithoutBuffer.add(attribute.name);
+				continue;
+			}
 
 			if (live.divisor > 0) {
 				instanceAttributes.push({ attribute, live });
@@ -382,6 +405,7 @@ export class GLRipper {
 			if (attributes[semantic]) continue;
 
 			attributes[semantic] = data;
+			this.stats.semanticsCaptured.add(semantic);
 			sourceTypes[semantic] = {
 				glType: live.type,
 				normalized: Boolean(live.normalized),
