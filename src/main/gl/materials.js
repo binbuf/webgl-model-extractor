@@ -11,6 +11,35 @@
 import { log } from '../../shared/log.js';
 import { isBlank } from './textures.js';
 
+/**
+ * Sampler types the texture reader can handle: it blits through a TEXTURE_2D,
+ * so anything that samples a plain 2D texture works regardless of its component
+ * type.
+ */
+const SAMPLER_2D_TYPES = new Set([
+	0x8b5e, // SAMPLER_2D
+	0x8dca, // INT_SAMPLER_2D
+	0x8dd2, // UNSIGNED_INT_SAMPLER_2D
+	0x8b62, // SAMPLER_2D_SHADOW
+]);
+
+/** Recognised but not yet readable; reported so the gap is visible. */
+const OTHER_SAMPLER_TYPES = new Set([
+	0x8b60, // SAMPLER_CUBE
+	0x8b5f, // SAMPLER_3D
+	0x8dc1, // SAMPLER_2D_ARRAY
+	0x8dc4, // SAMPLER_2D_ARRAY_SHADOW
+	0x8dc5, // SAMPLER_CUBE_SHADOW
+	0x8dd7, // UNSIGNED_INT_SAMPLER_2D_ARRAY
+	0x8dcf, // INT_SAMPLER_2D_ARRAY
+]);
+
+const SAMPLER_TYPE_NAMES = {
+	0x8b60: 'samplerCube', 0x8b5f: 'sampler3D', 0x8dc1: 'sampler2DArray',
+	0x8dc4: 'sampler2DArrayShadow', 0x8dc5: 'samplerCubeShadow',
+	0x8dd7: 'usampler2DArray', 0x8dcf: 'isampler2DArray',
+};
+
 /** Uniform name (lowercased) -> glTF material slot. */
 const SLOT_TABLE = new Map();
 
@@ -232,8 +261,19 @@ export function extractMaterial(gl, state, program, uniforms, collector, sampler
 		samplers = [];
 		const unmapped = [];
 
+		const unsupported = [];
+
 		for (const uniform of uniforms) {
-			if (uniform.type !== gl.SAMPLER_2D) continue;
+			// Accepting only SAMPLER_2D found nothing at all on a real site: WebGL2
+			// shaders reach for integer and array samplers routinely, and a
+			// program whose samplers are all of another type looked identical to
+			// a program with no textures.
+			if (!SAMPLER_2D_TYPES.has(uniform.type)) {
+				if (OTHER_SAMPLER_TYPES.has(uniform.type)) {
+					unsupported.push(`${uniform.name}:${SAMPLER_TYPE_NAMES[uniform.type] ?? uniform.type}`);
+				}
+				continue;
+			}
 
 			const slot = slotForUniform(uniform.name);
 			let location = null;
@@ -260,11 +300,19 @@ export function extractMaterial(gl, state, program, uniforms, collector, sampler
 		}
 
 		// Reported at info, not trace: this is the first thing worth knowing when
-		// geometry arrives without materials.
-		log.info('materials', 'sampler uniforms in this program', {
+		// geometry arrives without materials. When nothing at all was found, the
+		// full uniform list goes with it — an empty result is otherwise
+		// indistinguishable between "no textures", "samplers of a type we skip",
+		// and "reflection returned nothing".
+		const report = {
 			mapped: samplers.map(s => `${s.name}->${s.slot}${s.guessed ? ' (guessed)' : ''}`),
 			unmapped: unmapped.map(u => u.name),
-		});
+		};
+		if (unsupported.length) report.unsupportedSamplers = unsupported;
+		if (!samplers.length && !unmapped.length) {
+			report.allUniforms = uniforms.map(u => `${u.name}:0x${u.type.toString(16)}`).slice(0, 40);
+		}
+		log.info('materials', 'sampler uniforms in this program', report);
 
 		samplerCache?.set(program, samplers);
 	}
