@@ -6,6 +6,13 @@ import path from 'node:path';
 const WATCH = process.argv.includes('--watch');
 const VERSION = JSON.parse(await import('node:fs').then(fs => fs.promises.readFile('package.json', 'utf8'))).version;
 
+/** Compact local timestamp, e.g. 0804-1523. Identifies which build is running. */
+const BUILD_ID = (() => {
+	const d = new Date();
+	const pad = n => String(n).padStart(2, '0');
+	return `${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}`;
+})();
+
 const TARGETS = ['chrome', 'firefox'];
 
 /** Bundle entry points. All are IIFE classic scripts so they can be used as
@@ -109,6 +116,11 @@ async function buildTarget(target) {
 		define: {
 			__BUILD_TARGET__: JSON.stringify(target),
 			__VERSION__: JSON.stringify(VERSION),
+			// Surfaced in the console banner and diagnostics header. Reloading an
+			// unpacked extension needs both an extension reload *and* a page
+			// reload, and a stale content script is otherwise indistinguishable
+			// from a bug — this makes it obvious at a glance.
+			__BUILD_ID__: JSON.stringify(BUILD_ID),
 		},
 	});
 

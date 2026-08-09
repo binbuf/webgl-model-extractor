@@ -13,16 +13,25 @@ import { installWebGPUHook, gpuRippers } from './gpu/context.js';
 import { CaptureController } from './capture.js';
 import { Overlay } from './overlay.js';
 
+const VERSION = typeof __VERSION__ === 'string' ? __VERSION__ : 'dev';
+const BUILD_ID = typeof __BUILD_ID__ === 'string' ? __BUILD_ID__ : 'unbuilt';
+
+/** Identifies exactly which build a page is running. */
+function buildInfo() {
+	return {
+		version: VERSION,
+		build: BUILD_ID,
+		webglContexts: rippers.length,
+		webgpuDevices: gpuRippers.length,
+	};
+}
+
 log.configure(getSettings());
-log.info('hooks', `WebGL Ripper ${typeof __VERSION__ === 'string' ? __VERSION__ : 'dev'} initialising in ${window === window.top ? 'top frame' : 'iframe'}`);
+log.info('hooks', `WebGL Ripper ${VERSION} (build ${BUILD_ID}) initialising in ${window === window.top ? 'top frame' : 'iframe'}`);
 
 const overlay = new Overlay({
 	onCancel: () => controller.cancel(),
-	onCopyDiagnostics: () => log.dump({
-		webglContexts: rippers.length,
-		webgpuDevices: gpuRippers.length,
-		settings: getSettings(),
-	}),
+	onCopyDiagnostics: () => log.dump({ ...buildInfo(), settings: getSettings() }),
 });
 
 const controller = new CaptureController({
@@ -97,13 +106,14 @@ window.addEventListener('keydown', event => {
 // non-enumerable so it does not show up in casual page introspection.
 Object.defineProperty(window, '__webglRipper', {
 	value: {
-		get version() { return typeof __VERSION__ === 'string' ? __VERSION__ : 'dev'; },
+		get version() { return VERSION; },
+		get build() { return BUILD_ID; },
 		get contexts() { return rippers.length; },
 		get gpuDevices() { return gpuRippers.length; },
 		get settings() { return getSettings(); },
-		capture: () => controller.trigger(),
+		capture: () => controller.trigger({ source: 'console' }),
 		cancel: () => controller.cancel(),
-		diagnostics: () => log.dump({ contexts: rippers.length }),
+		diagnostics: () => log.dump(buildInfo()),
 	},
 	enumerable: false,
 	configurable: false,
