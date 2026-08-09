@@ -277,6 +277,52 @@ test('WebGL2 indexed: index buffers are read from the right place', async () => 
 		expect(value === 0 || value === 1, `UV ${value} must be 0 or 1`).toBe(true);
 	}
 
+	// The fixture's sampler is named `uTex`, which no exact-match table covers.
+	// Geometry without its texture reads as a capture failure, so assert it.
+	expect(json.images, 'the uTex sampler must be resolved to a material slot').toBeDefined();
+	expect(json.images.length).toBeGreaterThanOrEqual(1);
+	expect(json.materials?.[0]?.pbrMetallicRoughness?.baseColorTexture).toBeDefined();
+
+	await page.close();
+});
+
+test('capture raises no GL errors in the page', async () => {
+	// A capture must be invisible to the page's own error state. Binding a
+	// buffer to a target it was not created for raises INVALID_OPERATION into
+	// the *renderer's* error queue, which any engine calling getError() will
+	// see, and floods the console on every draw.
+	const page = await context.newPage();
+
+	const glErrors = [];
+	page.on('console', message => {
+		const text = message.text();
+		if (/INVALID_OPERATION|INVALID_ENUM|INVALID_VALUE|INVALID_FRAMEBUFFER/.test(text)) {
+			glErrors.push(text);
+		}
+	});
+
+	await page.goto('/webgl2-indexed.html');
+	await page.waitForFunction(() => window.FRAMES > 2);
+
+	// Drain anything the fixture itself produced during setup.
+	await page.evaluate(() => {
+		const gl = document.getElementById('c').getContext('webgl2');
+		while (gl.getError() !== gl.NO_ERROR) { /* drain */ }
+	});
+	glErrors.length = 0;
+
+	await captureScene(page);
+	await page.waitForFunction(count => window.FRAMES > count + 2, await page.evaluate(() => window.FRAMES));
+
+	// The page's own error queue must be clean afterwards.
+	const glError = await page.evaluate(() => {
+		const gl = document.getElementById('c').getContext('webgl2');
+		return gl.getError();
+	});
+
+	expect(glError, `page GL error queue must be empty, got 0x${glError.toString(16)}`).toBe(0);
+	expect(glErrors, `capture must not log GL errors:\n${glErrors.join('\n')}`).toHaveLength(0);
+
 	await page.close();
 });
 
@@ -453,30 +499,42 @@ test('buffer shadowing does not grow without bound', async () => {
 	await page.goto('/webgl1-cube.html');
 	await page.waitForFunction(() => window.FRAMES > 2);
 
-	// Churn buffers the way a streaming scene would. The old implementation
-	// retained every upload forever because deleteBuffer cleared the wrong map.
-	const grew = await page.evaluate(async () => {
+	// Measured after a forced collection, not after a sleep. Sampling the heap
+	// without collecting measures GC scheduling, not retention, and would either
+	// flake or pass a genuine leak depending on timing.
+	const cdp = await context.newCDPSession(page);
+	const collect = async () => {
+		await cdp.send('HeapProfiler.collectGarbage');
+		return (await page.evaluate(() => performance.memory?.usedJSHeapSize ?? 0));
+	};
+
+	const before = await collect();
+
+	// Churn buffers the way a streaming scene does. The old implementation
+	// retained every upload forever, because deleteBuffer cleared the wrong map.
+	const CHURN = 3000;
+	const PAYLOAD_BYTES = 4096 * 4;
+	await page.evaluate(count => {
 		const gl = document.getElementById('c').getContext('webgl');
 		const payload = new Float32Array(4096);
-
-		const sample = () => performance.memory?.usedJSHeapSize ?? 0;
-		const start = sample();
-
-		for (let i = 0; i < 3000; i++) {
+		for (let i = 0; i < count; i++) {
 			const buffer = gl.createBuffer();
 			gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
 			gl.bufferData(gl.ARRAY_BUFFER, payload, gl.STATIC_DRAW);
 			gl.deleteBuffer(buffer);
 		}
+	}, CHURN);
 
-		await new Promise(resolve => setTimeout(resolve, 300));
-		return { start, end: sample() };
-	});
+	const after = await collect();
 
-	// 3000 * 16KB is ~48MB if nothing is released. Allow generous headroom for
-	// unrelated allocation; the point is that it is not proportional.
-	if (grew.start > 0) {
-		expect(grew.end - grew.start).toBeLessThan(24 * 1024 * 1024);
+	if (before > 0) {
+		// Retaining every shadow copy would be ~48MB here. Anything near that is
+		// the leak; a few MB of unrelated allocation is expected.
+		const retainedIfLeaking = CHURN * PAYLOAD_BYTES;
+		expect(
+			after - before,
+			`retained ${((after - before) / 1048576).toFixed(1)}MB; a full leak would be ${(retainedIfLeaking / 1048576).toFixed(0)}MB`
+		).toBeLessThan(retainedIfLeaking / 4);
 	}
 
 	await page.close();

@@ -15,6 +15,7 @@ import { crc32 } from '../src/exporters/zip.js';
 import { extractAttribute, extractIndices, decodeHalf, GLType } from '../src/main/gl/geometry.js';
 import { analyzeShaders, resolveSemantic, inferFromData } from '../src/main/gl/semantics.js';
 import { compactSkin, looksLikeBoneMatrixUniform } from '../src/main/gl/skinning.js';
+import { slotForUniform } from '../src/main/gl/materials.js';
 import { decodeVertexAttribute, describeFormat, topologyToMode } from '../src/main/gpu/formats.js';
 import { analyzeWGSL, semanticFromFormat } from '../src/main/gpu/wgsl.js';
 import { coerce, DEFAULTS } from '../src/shared/settings.js';
@@ -445,6 +446,49 @@ test('semantics: tier order prefers shader analysis over the name table', () => 
 	const nameOnly = resolveSemantic('aVertexNormal', new Map(), null, {});
 	assert.equal(nameOnly.semantic, Semantic.NORMAL);
 	assert.equal(nameOnly.tier, 3);
+});
+
+// ----------------------------------------------------------------- materials
+
+test('materials: recognises conventional sampler names exactly', () => {
+	assert.equal(slotForUniform('map'), 'baseColor');
+	assert.equal(slotForUniform('normalMap'), 'normal');
+	assert.equal(slotForUniform('roughnessMap'), 'metallicRoughness');
+	assert.equal(slotForUniform('emissiveMap'), 'emissive');
+	assert.equal(slotForUniform('aoMap'), 'occlusion');
+});
+
+test('materials: recognises decorated and abbreviated sampler names', () => {
+	// An unrecognised sampler exports a mesh with no texture, which reads as a
+	// capture failure rather than the naming gap it actually is.
+	assert.equal(slotForUniform('uTex'), 'baseColor');
+	assert.equal(slotForUniform('u_tex0'), 'baseColor');
+	assert.equal(slotForUniform('tDiffuse'), 'baseColor');
+	assert.equal(slotForUniform('s_baseColour'), 'baseColor');
+	assert.equal(slotForUniform('uAlbedoTexture'), 'baseColor');
+	assert.equal(slotForUniform('material_MainTex'), 'baseColor');
+
+	assert.equal(slotForUniform('uNormalTex'), 'normal');
+	assert.equal(slotForUniform('t_bumpMap'), 'normal');
+	assert.equal(slotForUniform('uMetalRoughTex'), 'metallicRoughness');
+	assert.equal(slotForUniform('u_ORM'), 'metallicRoughness');
+	assert.equal(slotForUniform('uEmissiveTex'), 'emissive');
+	assert.equal(slotForUniform('u_occlusionTex'), 'occlusion');
+});
+
+test('materials: specific slots win over the base-color catch-all', () => {
+	// "normalMap" contains "map"; the specific pattern must be tried first.
+	assert.equal(slotForUniform('uNormalMap'), 'normal');
+	assert.equal(slotForUniform('uRoughnessMap'), 'metallicRoughness');
+	assert.equal(slotForUniform('uEmissiveMap'), 'emissive');
+});
+
+test('materials: leaves genuinely unrelated uniforms alone', () => {
+	assert.equal(slotForUniform('uProjectionMatrix'), null);
+	assert.equal(slotForUniform('uTime'), null);
+	assert.equal(slotForUniform('lightDirection'), null);
+	assert.equal(slotForUniform(''), null);
+	assert.equal(slotForUniform(null), null);
 });
 
 // -------------------------------------------------------------------- WebGPU

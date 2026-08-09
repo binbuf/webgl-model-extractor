@@ -47,6 +47,14 @@ export class GLState {
 		/** Stable identity per buffer, so meshes can be told apart. */
 		this.bufferIds = new WeakMap();
 		this._nextBufferId = 1;
+		/**
+		 * The target each buffer was first bound to. WebGL types a buffer on
+		 * first bind — ELEMENT for ELEMENT_ARRAY_BUFFER, OTHER for anything else
+		 * — and binding it to the other kind raises INVALID_OPERATION *into the
+		 * page's own error state*. Reading a buffer therefore has to go through
+		 * the target the page itself chose.
+		 */
+		this.bufferTargets = new WeakMap();
 
 		/** texture unit -> WebGLTexture */
 		this.textureUnits = new Map();
@@ -93,8 +101,25 @@ export class GLState {
 	}
 
 	bindBuffer(target, buffer) {
-		if (buffer) this.boundBuffers.set(target, buffer);
-		else this.boundBuffers.delete(target);
+		if (buffer) {
+			this.boundBuffers.set(target, buffer);
+			if (!this.bufferTargets.has(buffer)) this.bufferTargets.set(buffer, target);
+		} else {
+			this.boundBuffers.delete(target);
+		}
+	}
+
+	/** GL binding query enum for a bind target, or undefined if we cannot read it back. */
+	_bindingEnumFor(target) {
+		const gl = this.gl;
+		switch (target) {
+			case gl.ARRAY_BUFFER: return gl.ARRAY_BUFFER_BINDING;
+			case gl.ELEMENT_ARRAY_BUFFER: return gl.ELEMENT_ARRAY_BUFFER_BINDING;
+			case gl.COPY_READ_BUFFER: return gl.COPY_READ_BUFFER_BINDING;
+			case gl.COPY_WRITE_BUFFER: return gl.COPY_WRITE_BUFFER_BINDING;
+			case gl.UNIFORM_BUFFER: return gl.UNIFORM_BUFFER_BINDING;
+			default: return undefined;
+		}
 	}
 
 	getBoundBuffer(target) {
@@ -166,20 +191,21 @@ export class GLState {
 	readBuffer(buffer, byteLength) {
 		if (!buffer) return null;
 
-		if (this.isWebGL2) {
-			const gl = this.gl;
+		// Read through the target the page bound this buffer to, never a
+		// different one. WebGL types a buffer on first bind and rejects any
+		// cross-type rebind with INVALID_OPERATION — an error raised into the
+		// page's own error state, which a renderer checking getError() will see.
+		// Guessing a target also risks reading back whichever buffer happened to
+		// be bound instead, which decodes as noise.
+		const target = this.isWebGL2 ? this.bufferTargets.get(buffer) : undefined;
+		const bindingEnum = target === undefined ? undefined : this._bindingEnumFor(target);
 
-			// COPY_READ_BUFFER, not ARRAY_BUFFER. WebGL fixes a buffer's target
-			// on first bind: a buffer used as ELEMENT_ARRAY_BUFFER cannot be
-			// rebound to ARRAY_BUFFER, and the attempt raises INVALID_OPERATION
-			// while leaving the previous binding in place. getBufferSubData then
-			// reads whatever *was* bound — vertex data interpreted as indices,
-			// which decodes as noise. COPY_READ_BUFFER is explicitly exempt from
-			// the target-fixing rule and disturbs no state the page relies on.
-			const target = gl.COPY_READ_BUFFER;
-			const previous = gl.getParameter(gl.COPY_READ_BUFFER_BINDING);
+		if (bindingEnum !== undefined) {
+			const gl = this.gl;
+			const previous = gl.getParameter(bindingEnum);
+			const alreadyBound = previous === buffer;
 			try {
-				gl.bindBuffer(target, buffer);
+				if (!alreadyBound) gl.bindBuffer(target, buffer);
 				const size = byteLength ?? gl.getBufferParameter(target, gl.BUFFER_SIZE);
 				if (size > 0) {
 					const out = new Uint8Array(size);
@@ -189,7 +215,11 @@ export class GLState {
 			} catch (error) {
 				log.debug('geometry', 'getBufferSubData failed, using shadow copy:', error);
 			} finally {
-				try { gl.bindBuffer(target, previous); } catch { /* context lost */ }
+				// ELEMENT_ARRAY_BUFFER binding is part of VAO state, so restoring
+				// it immediately keeps the page's vertex array intact.
+				if (!alreadyBound) {
+					try { gl.bindBuffer(target, previous); } catch { /* context lost */ }
+				}
 			}
 		}
 

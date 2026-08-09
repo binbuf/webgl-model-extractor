@@ -43,12 +43,41 @@ for (let i = 0; i < 32; i++) {
 	SLOT_TABLE.set(`sampler${i}`, 'baseColor');
 }
 
+/**
+ * Pattern fallback, most specific first. An exact-match table alone is far too
+ * brittle: `uTex`, `tDiffuse`, `s_baseColour` and a hundred other spellings are
+ * all ordinary, and an unrecognised sampler means the mesh exports with no
+ * texture at all — which reads as a capture failure rather than a naming gap.
+ * Order matters, because the base-color pattern is deliberately a catch-all.
+ */
+const SLOT_PATTERNS = [
+	[/norm|bump/, 'normal'],
+	[/rough|metal|specular|\borm\b|\barm\b/, 'metallicRoughness'],
+	[/emissi|glow/, 'emissive'],
+	[/occlusion|(^|[^a-z])ao([^a-z]|$)|lightmap/, 'occlusion'],
+	[/albedo|basecolou?r|diffuse|colou?r|main|sampler|texture|tex|map|image/, 'baseColor'],
+];
+
 export function slotForUniform(name) {
 	if (!name) return null;
+
 	const normalized = String(name).toLowerCase().replace(/\[\d*\]$/, '');
 	if (SLOT_TABLE.has(normalized)) return SLOT_TABLE.get(normalized);
-	const stripped = normalized.replace(/^(u_|u|s_|t_|tex_)/, '');
-	return SLOT_TABLE.get(stripped) ?? null;
+
+	// Common decorations that carry no meaning: u_/uTex, s_/t_ prefixes,
+	// trailing digits, and separator noise.
+	const stripped = normalized
+		.replace(/^(u_|s_|t_|tex_|in_|g_)/, '')
+		.replace(/^[ust](?=[a-z])/, '')
+		.replace(/[_\s]/g, '')
+		.replace(/\d+$/, '');
+
+	if (SLOT_TABLE.has(stripped)) return SLOT_TABLE.get(stripped);
+
+	for (const [pattern, slot] of SLOT_PATTERNS) {
+		if (pattern.test(normalized) || pattern.test(stripped)) return slot;
+	}
+	return null;
 }
 
 /**
