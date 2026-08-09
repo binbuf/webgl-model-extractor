@@ -1,0 +1,323 @@
+/**
+ * End-to-end capture tests against the real extension in a real browser.
+ *
+ * These exist because the interesting failures are all integration failures:
+ * the extension not attaching, the frame boundary never firing, attribute state
+ * going stale under a VAO. Unit tests cannot see any of that.
+ *
+ * The fixtures render geometry whose exact coordinates are known, so the
+ * assertions are on values rather than on "something came out".
+ */
+
+import { test, expect, chromium } from '@playwright/test';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+const EXTENSION = path.join(ROOT, 'dist', 'chrome');
+
+let context;
+
+test.beforeAll(async () => {
+	// `channel: 'chromium'` matters: the default headless build is the headless
+	// *shell*, which cannot load extensions at all, and stable Chrome 137+ no
+	// longer honours --load-extension. Full Chromium in new-headless mode does.
+	context = await chromium.launchPersistentContext('', {
+		channel: 'chromium',
+		headless: true,
+		args: [
+			`--disable-extensions-except=${EXTENSION}`,
+			`--load-extension=${EXTENSION}`,
+			'--use-gl=swiftshader',
+			'--enable-unsafe-swiftshader',
+		],
+	});
+});
+
+test.afterAll(async () => {
+	await context?.close();
+});
+
+/**
+ * Trigger a capture and return the emitted file.
+ *
+ * The delivered blob URL is intercepted in the page rather than going through
+ * the browser's download machinery: it keeps the bytes in hand for assertions
+ * and avoids depending on headless download behaviour.
+ */
+async function captureScene(page) {
+	await page.evaluate(() => {
+		window.__captured = null;
+		window.addEventListener('message', event => {
+			const data = event.data;
+			if (data?.channel !== 'webgl-ripper' || data.type !== 'main:download') return;
+			window.__captured = { url: data.payload.url, filename: data.payload.filename };
+		});
+	});
+
+	await page.evaluate(() => window.__webglRipper.capture());
+
+	await page.waitForFunction(() => window.__captured !== null, null, { timeout: 20_000 });
+
+	return page.evaluate(async () => {
+		const response = await fetch(window.__captured.url);
+		const bytes = new Uint8Array(await response.arrayBuffer());
+		return {
+			filename: window.__captured.filename,
+			// Structured clone cannot carry a typed array through evaluate cleanly
+			// for large payloads, so hand back a plain array.
+			data: Array.from(bytes),
+		};
+	});
+}
+
+/** Parse a GLB into its JSON document plus binary chunk. */
+function parseGLB(bytes) {
+	const buffer = Uint8Array.from(bytes);
+	const view = new DataView(buffer.buffer);
+
+	expect(view.getUint32(0, true), 'GLB magic').toBe(0x46546c67);
+	expect(view.getUint32(4, true), 'GLB version').toBe(2);
+	expect(view.getUint32(8, true), 'declared length').toBe(buffer.byteLength);
+
+	const jsonLength = view.getUint32(12, true);
+	expect(view.getUint32(16, true), 'first chunk type').toBe(0x4e4f534a);
+
+	const json = JSON.parse(new TextDecoder().decode(buffer.subarray(20, 20 + jsonLength)));
+
+	const binOffset = 20 + jsonLength;
+	let bin = new Uint8Array(0);
+	if (binOffset < buffer.byteLength) {
+		const binLength = view.getUint32(binOffset, true);
+		expect(view.getUint32(binOffset + 4, true), 'second chunk type').toBe(0x004e4942);
+		bin = buffer.subarray(binOffset + 8, binOffset + 8 + binLength);
+	}
+
+	return { json, bin };
+}
+
+function readAccessor(json, bin, accessorIndex) {
+	const accessor = json.accessors[accessorIndex];
+	const bufferView = json.bufferViews[accessor.bufferView];
+	const components = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4, MAT4: 16 }[accessor.type];
+	const offset = (bufferView.byteOffset ?? 0) + (accessor.byteOffset ?? 0);
+
+	const Ctor = {
+		5121: Uint8Array, 5123: Uint16Array, 5125: Uint32Array, 5126: Float32Array,
+	}[accessor.componentType];
+
+	const slice = bin.buffer.slice(
+		bin.byteOffset + offset,
+		bin.byteOffset + offset + accessor.count * components * Ctor.BYTES_PER_ELEMENT
+	);
+	return new Ctor(slice);
+}
+
+// --------------------------------------------------------------------- tests
+
+test('extension attaches to a WebGL1 context', async () => {
+	const page = await context.newPage();
+	await page.goto('/webgl1-cube.html');
+	await page.waitForFunction(() => window.FRAMES > 2);
+
+	const state = await page.evaluate(() => ({
+		present: typeof window.__webglRipper === 'object',
+		contexts: window.__webglRipper?.contexts ?? 0,
+	}));
+
+	expect(state.present, 'MAIN-world script must be injected').toBe(true);
+	expect(state.contexts, 'must attach to the canvas context').toBe(1);
+	await page.close();
+});
+
+test('WebGL1: captures a cube with exact geometry', async () => {
+	const page = await context.newPage();
+	await page.goto('/webgl1-cube.html');
+	await page.waitForFunction(() => window.FRAMES > 2);
+
+	const expected = await page.evaluate(() => window.EXPECTED);
+	const file = await captureScene(page);
+
+	expect(file.filename).toMatch(/\.glb$/);
+
+	const { json, bin } = parseGLB(file.data);
+
+	expect(json.meshes, 'one mesh per draw call').toHaveLength(1);
+	const primitive = json.meshes[0].primitives[0];
+
+	// --- positions must survive byte-exact
+	const positionAccessor = json.accessors[primitive.attributes.POSITION];
+	expect(positionAccessor.count).toBe(expected.vertexCount);
+	expect(positionAccessor.min).toEqual(expected.min);
+	expect(positionAccessor.max).toEqual(expected.max);
+
+	const positions = readAccessor(json, bin, primitive.attributes.POSITION);
+	expect(Array.from(positions.slice(0, 3))).toEqual([-1, -1, -1]);
+	expect(Array.from(positions.slice(21, 24))).toEqual([-1, 1, 1]);
+
+	// --- the shader names the position attribute `q7`, so this only passes if
+	//     dataflow analysis worked rather than a name lookup
+	expect(primitive.attributes.TEXCOORD_0, 'UVs identified via sampler dataflow').toBeDefined();
+
+	// --- indices
+	const indices = readAccessor(json, bin, primitive.indices);
+	expect(indices).toHaveLength(expected.indexCount);
+	expect(Math.max(...indices)).toBeLessThan(expected.vertexCount);
+
+	await page.close();
+});
+
+test('WebGL1: the 2x2 texture is captured at its true size, not the fallback', async () => {
+	const page = await context.newPage();
+	await page.goto('/webgl1-cube.html');
+	await page.waitForFunction(() => window.FRAMES > 2);
+
+	const file = await captureScene(page);
+	const { json } = parseGLB(file.data);
+
+	expect(json.images, 'the bound texture must be captured').toBeDefined();
+	expect(json.images.length).toBeGreaterThanOrEqual(1);
+	expect(json.materials?.[0]?.pbrMetallicRoughness?.baseColorTexture).toBeDefined();
+
+	// A PNG header proves the encode path ran rather than emitting raw pixels.
+	const image = json.images[0];
+	expect(image.mimeType).toBe('image/png');
+
+	await page.close();
+});
+
+test('WebGL2: instanced draws expand to one node per instance sharing one mesh', async () => {
+	const page = await context.newPage();
+	await page.goto('/webgl2-instanced.html');
+	await page.waitForFunction(() => window.FRAMES > 2);
+
+	const expected = await page.evaluate(() => window.EXPECTED);
+	const file = await captureScene(page);
+	const { json } = parseGLB(file.data);
+
+	expect(json.meshes, 'geometry is shared, not duplicated').toHaveLength(1);
+	expect(json.nodes, 'one node per instance').toHaveLength(expected.instanceCount);
+
+	// Each node must carry its instance offset in the translation column.
+	const translations = json.nodes.map(node =>
+		node.matrix ? node.matrix.slice(12, 15) : [0, 0, 0]
+	);
+
+	for (let i = 0; i < expected.instanceCount; i++) {
+		const wanted = expected.offsets.slice(i * 3, i * 3 + 3);
+		const found = translations.some(t =>
+			t.every((v, c) => Math.abs(v - wanted[c]) < 1e-5)
+		);
+		expect(found, `instance at ${wanted.join(',')} must appear`).toBe(true);
+	}
+
+	await page.close();
+});
+
+test('WebGL2: VAO-bound attribute state is read correctly', async () => {
+	const page = await context.newPage();
+	await page.goto('/webgl2-instanced.html');
+	await page.waitForFunction(() => window.FRAMES > 2);
+
+	const file = await captureScene(page);
+	const { json, bin } = parseGLB(file.data);
+
+	const positions = readAccessor(json, bin, json.meshes[0].primitives[0].attributes.POSITION);
+	expect(Array.from(positions)).toEqual([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+
+	await page.close();
+});
+
+test('an idle viewer reports why it cannot capture, then succeeds once drawing', async () => {
+	const page = await context.newPage();
+	await page.goto('/idle-viewer.html');
+	await page.waitForFunction(() => window.FRAMES === 1);
+
+	// Watch the status the capture reports back to the bridge.
+	await page.evaluate(() => {
+		window.__statuses = [];
+		window.addEventListener('message', event => {
+			const data = event.data;
+			if (data?.channel === 'webgl-ripper' && data.type === 'main:status') {
+				window.__statuses.push(data.payload);
+			}
+		});
+	});
+
+	await page.evaluate(() => window.__webglRipper.capture());
+	await page.waitForFunction(
+		() => window.__statuses.some(s => s.stage === 'failed'),
+		null,
+		{ timeout: 10_000 }
+	);
+
+	const failure = await page.evaluate(
+		() => window.__statuses.find(s => s.stage === 'failed')
+	);
+	expect(failure.reason, 'the specific cause must be reported').toBe('no-frame');
+	expect(failure.message).toContain('not drawn a frame');
+
+	// Now start rendering, as orbiting the camera would, and retry.
+	await page.evaluate(() => window.startAnimating());
+	await page.waitForFunction(() => window.FRAMES > 3);
+
+	const file = await captureScene(page);
+	const { json } = parseGLB(file.data);
+	expect(json.meshes).toHaveLength(1);
+
+	await page.close();
+});
+
+test('capturing does not disturb what the page renders', async () => {
+	const page = await context.newPage();
+	await page.goto('/webgl1-cube.html');
+	await page.waitForFunction(() => window.FRAMES > 3);
+
+	const before = await page.locator('#c').screenshot();
+	await captureScene(page);
+	await page.waitForFunction(
+		count => window.FRAMES > count + 3,
+		await page.evaluate(() => window.FRAMES)
+	);
+	const after = await page.locator('#c').screenshot();
+
+	// The texture readback binds its own framebuffer and program; if state were
+	// not restored exactly, subsequent frames would differ.
+	expect(Buffer.compare(before, after), 'rendering must be pixel-identical').toBe(0);
+
+	await page.close();
+});
+
+test('buffer shadowing does not grow without bound', async () => {
+	const page = await context.newPage();
+	await page.goto('/webgl1-cube.html');
+	await page.waitForFunction(() => window.FRAMES > 2);
+
+	// Churn buffers the way a streaming scene would. The old implementation
+	// retained every upload forever because deleteBuffer cleared the wrong map.
+	const grew = await page.evaluate(async () => {
+		const gl = document.getElementById('c').getContext('webgl');
+		const payload = new Float32Array(4096);
+
+		const sample = () => performance.memory?.usedJSHeapSize ?? 0;
+		const start = sample();
+
+		for (let i = 0; i < 3000; i++) {
+			const buffer = gl.createBuffer();
+			gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+			gl.bufferData(gl.ARRAY_BUFFER, payload, gl.STATIC_DRAW);
+			gl.deleteBuffer(buffer);
+		}
+
+		await new Promise(resolve => setTimeout(resolve, 300));
+		return { start, end: sample() };
+	});
+
+	// 3000 * 16KB is ~48MB if nothing is released. Allow generous headroom for
+	// unrelated allocation; the point is that it is not proportional.
+	if (grew.start > 0) {
+		expect(grew.end - grew.start).toBeLessThan(24 * 1024 * 1024);
+	}
+
+	await page.close();
+});

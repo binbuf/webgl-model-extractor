@@ -8,9 +8,12 @@
     "build": "node build.mjs",
     "watch": "node build.mjs --watch",
     "test": "node --test test/unit.test.mjs",
+    "test:e2e": "playwright test",
+    "test:all": "npm run build && npm test && npm run test:e2e",
     "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\""
   },
   "devDependencies": {
+    "@playwright/test": "^1.62.1",
     "esbuild": "^0.25.0"
   }
 }
