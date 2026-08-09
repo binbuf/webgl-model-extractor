@@ -228,6 +228,58 @@ test('WebGL2: VAO-bound attribute state is read correctly', async () => {
 	await page.close();
 });
 
+test('WebGL2 indexed: index buffers are read from the right place', async () => {
+	// The combination real engines use, and the one nothing else here covered:
+	// WebGL2 + VAO + ELEMENT_ARRAY_BUFFER + interleaved vertices. WebGL fixes a
+	// buffer's target for life, so reading an index buffer through ARRAY_BUFFER
+	// silently returns whatever else was bound — which decodes as noise.
+	const page = await context.newPage();
+	await page.goto('/webgl2-indexed.html');
+	await page.waitForFunction(() => window.FRAMES > 2);
+
+	const expected = await page.evaluate(() => window.EXPECTED);
+	const file = await captureScene(page);
+	const { json, bin } = parseGLB(file.data);
+
+	expect(json.meshes, 'two distinct meshes must not be deduplicated together')
+		.toHaveLength(expected.meshCount);
+
+	for (const mesh of json.meshes) {
+		const primitive = mesh.primitives[0];
+		const indices = readAccessor(json, bin, primitive.indices);
+
+		expect(indices, 'every index must survive').toHaveLength(expected.indexCount);
+		expect(Array.from(indices)).toEqual(expected.firstIndices);
+
+		const positionAccessor = json.accessors[primitive.attributes.POSITION];
+		expect(positionAccessor.count).toBe(expected.vertexCount);
+	}
+
+	// One mesh is the unit cube, the other is shifted +10 on X. If either the
+	// index or the vertex read were wrong, these bounds would not hold.
+	const bounds = json.meshes
+		.map(m => json.accessors[m.primitives[0].attributes.POSITION])
+		.map(a => ({ min: a.min, max: a.max }));
+
+	const hasCube = bounds.some(b =>
+		b.min.every((v, i) => Math.abs(v - expected.cubeMin[i]) < 1e-5)
+		&& b.max.every((v, i) => Math.abs(v - expected.cubeMax[i]) < 1e-5));
+	const hasShifted = bounds.some(b =>
+		b.min.every((v, i) => Math.abs(v - expected.shiftedMin[i]) < 1e-5)
+		&& b.max.every((v, i) => Math.abs(v - expected.shiftedMax[i]) < 1e-5));
+
+	expect(hasCube, `unit cube must be present, got ${JSON.stringify(bounds)}`).toBe(true);
+	expect(hasShifted, `shifted cube must be present, got ${JSON.stringify(bounds)}`).toBe(true);
+
+	// De-interleaving must produce exact UVs, not fragments of position data.
+	const uvs = readAccessor(json, bin, json.meshes[0].primitives[0].attributes.TEXCOORD_0);
+	for (const value of uvs) {
+		expect(value === 0 || value === 1, `UV ${value} must be 0 or 1`).toBe(true);
+	}
+
+	await page.close();
+});
+
 test('an on-demand viewer stays armed while idle and fires once it draws', async () => {
 	// This is the Sketchfab shape: the viewer renders one frame and then stops
 	// until you touch it. Arming must persist across idle frames rather than

@@ -25,6 +25,13 @@ const MODEL_MATRIX_NAMES = new Set([
 /** three.js exposes view*model rather than model; usable only with the view inverse. */
 const MODEL_VIEW_NAMES = new Set(['modelviewmatrix', 'umodelviewmatrix', 'mvmatrix', 'modelview']);
 
+/**
+ * Ceiling on the vertex count a single draw may imply. Indices that decode to
+ * something larger mean the index buffer was misread, and continuing would
+ * allocate hundreds of megabytes to build a mesh of noise.
+ */
+const MAX_PLAUSIBLE_VERTICES = 8_000_000;
+
 export class GLRipper {
 	constructor(gl, isWebGL2, { onFrameCaptured, onDrawWhileArmed } = {}) {
 		this.gl = gl;
@@ -49,7 +56,10 @@ export class GLRipper {
 		this.programInfo = new WeakMap();
 
 		this.clearCount = 0;
-		this.stats = { draws: 0, skippedNoPosition: 0, skippedMode: 0, unknownAttributes: new Set() };
+		this.stats = {
+			draws: 0, skippedNoPosition: 0, skippedMode: 0,
+			skippedImplausible: 0, unknownAttributes: new Set(),
+		};
 
 		this._install();
 	}
@@ -78,7 +88,10 @@ export class GLRipper {
 		this.draws = [];
 		this.bufferCache.clear();
 		this.collector = new TextureCollector(this.gl, this.state, this.reader, this.settings);
-		this.stats = { draws: 0, skippedNoPosition: 0, skippedMode: 0, unknownAttributes: new Set() };
+		this.stats = {
+			draws: 0, skippedNoPosition: 0, skippedMode: 0,
+			skippedImplausible: 0, unknownAttributes: new Set(),
+		};
 		log.info('capture', 'frame capture started');
 	}
 
@@ -219,6 +232,10 @@ export class GLRipper {
 		let vertexFirst = first ?? 0;
 		let vertexCount = count ?? 0;
 
+		// Identity, not shape: two meshes sharing a vertex layout are still two
+		// meshes. Keying on counts alone merged them into one.
+		const dedupeParts = [mode];
+
 		if (indexType !== undefined && indexType !== null) {
 			const indexBuffer = gl.getParameter(gl.ELEMENT_ARRAY_BUFFER_BINDING);
 			const indexData = this._readBuffer(indexBuffer);
@@ -230,6 +247,16 @@ export class GLRipper {
 			if (!indices || !indices.length) return;
 			vertexFirst = 0;
 			vertexCount = maxIndex(indices) + 1;
+
+			if (vertexCount > MAX_PLAUSIBLE_VERTICES) {
+				log.warn('geometry', `discarding a draw whose indices reach vertex ${vertexCount}; the index buffer did not read cleanly`);
+				this.stats.skippedImplausible++;
+				return;
+			}
+
+			dedupeParts.push(`i:${this.state.bufferId(indexBuffer)}:${indexByteOffset ?? 0}:${count}:${indexType}`);
+		} else {
+			dedupeParts.push(`a:${vertexFirst}:${vertexCount}`);
 		}
 
 		if (vertexCount <= 0) return;
@@ -237,7 +264,6 @@ export class GLRipper {
 		// --- vertex attributes --------------------------------------------
 		const attributes = {};
 		const instanceAttributes = [];
-		const dedupeParts = [mode, vertexFirst, vertexCount, indices ? indices.length : 0];
 
 		for (const attribute of info.attributes) {
 			const live = this.state.getAttribState(attribute.loc);
@@ -264,7 +290,9 @@ export class GLRipper {
 			if (attributes[semantic]) continue;
 
 			attributes[semantic] = data;
-			dedupeParts.push(`${semantic}:${attribute.loc}`);
+			dedupeParts.push(
+				`${semantic}:${this.state.bufferId(live.buffer)}:${live.offset}:${live.stride}:${live.type}`
+			);
 
 			if (tier > 1) {
 				log.trace('geometry', `"${attribute.name}" resolved to ${semantic} via tier ${tier}`);

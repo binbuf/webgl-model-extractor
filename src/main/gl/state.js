@@ -44,6 +44,9 @@ export class GLState {
 		this.bufferData = new WeakMap();
 		/** Buffers we have seen, for diagnostics only (count, not retention). */
 		this.bufferCount = 0;
+		/** Stable identity per buffer, so meshes can be told apart. */
+		this.bufferIds = new WeakMap();
+		this._nextBufferId = 1;
 
 		/** texture unit -> WebGLTexture */
 		this.textureUnits = new Map();
@@ -71,6 +74,22 @@ export class GLState {
 
 	noteBufferCreated() {
 		this.bufferCount++;
+	}
+
+	/**
+	 * Stable id for a buffer. Mesh deduplication has to key on *which buffer*
+	 * the data came from — keying on vertex counts and attribute locations
+	 * alone merges any two meshes that happen to share a vertex layout, which
+	 * is the norm inside a single engine.
+	 */
+	bufferId(buffer) {
+		if (!buffer) return 0;
+		let id = this.bufferIds.get(buffer);
+		if (id === undefined) {
+			id = this._nextBufferId++;
+			this.bufferIds.set(buffer, id);
+		}
+		return id;
 	}
 
 	bindBuffer(target, buffer) {
@@ -149,8 +168,16 @@ export class GLState {
 
 		if (this.isWebGL2) {
 			const gl = this.gl;
-			const target = gl.ARRAY_BUFFER;
-			const previous = gl.getParameter(gl.ARRAY_BUFFER_BINDING);
+
+			// COPY_READ_BUFFER, not ARRAY_BUFFER. WebGL fixes a buffer's target
+			// on first bind: a buffer used as ELEMENT_ARRAY_BUFFER cannot be
+			// rebound to ARRAY_BUFFER, and the attempt raises INVALID_OPERATION
+			// while leaving the previous binding in place. getBufferSubData then
+			// reads whatever *was* bound — vertex data interpreted as indices,
+			// which decodes as noise. COPY_READ_BUFFER is explicitly exempt from
+			// the target-fixing rule and disturbs no state the page relies on.
+			const target = gl.COPY_READ_BUFFER;
+			const previous = gl.getParameter(gl.COPY_READ_BUFFER_BINDING);
 			try {
 				gl.bindBuffer(target, buffer);
 				const size = byteLength ?? gl.getBufferParameter(target, gl.BUFFER_SIZE);
