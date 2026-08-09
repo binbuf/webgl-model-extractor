@@ -29,6 +29,7 @@ export function installWebGPUHook(hooks = {}) {
 			});
 			gpuRippers.push(ripper);
 			log.info('hooks', `attached to a WebGPU device (${gpuRippers.length} total in this frame)`);
+			hooks.onContextCreated?.(ripper);
 		} catch (error) {
 			log.error('hooks', 'failed to attach to WebGPU device:', error);
 		}

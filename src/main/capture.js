@@ -27,6 +27,9 @@ const IDLE_HINT_MS = 1500;
  *  the documented workflow for viewers that only render on interaction. */
 const ARM_TIMEOUT_MS = 30_000;
 
+/** Triggers that reach every frame of the tab, not just the focused one. */
+const BROADCAST_SOURCES = new Set(['popup', 'command', 'context-menu']);
+
 export class CaptureController {
 	constructor({ onStage } = {}) {
 		this.busy = false;
@@ -56,7 +59,7 @@ export class CaptureController {
 
 	// --------------------------------------------------------------- trigger
 
-	trigger() {
+	trigger({ source } = {}) {
 		if (this.busy) {
 			log.warn('capture', 'a capture is already in progress');
 			return;
@@ -67,12 +70,19 @@ export class CaptureController {
 		const liveGPU = activeGPURippers();
 		const total = live.length + liveGPU.length;
 
-		if (!total) {
-			const message = (rippers.length || gpuRippers.length)
-				? 'This frame had a graphics context but it has been lost.'
-				: 'No WebGL or WebGPU context in this frame. If the 3D view is inside an iframe, the capture must be triggered there.';
-			log.warn('capture', message);
-			this.setStage(Stage.FAILED, { message, reason: 'no-context' });
+		// A frame with no graphics context at all is the normal case for the
+		// *other* frames of a tab: the trigger is broadcast everywhere, and only
+		// one frame holds the canvas. Those frames must stay silent, or their
+		// failure status overwrites the successful frame's in the popup.
+		if (!total && !rippers.length && !gpuRippers.length) {
+			if (BROADCAST_SOURCES.has(source)) {
+				log.debug('capture', 'no graphics context in this frame; leaving the trigger to other frames');
+				return;
+			}
+			this.setStage(Stage.FAILED, {
+				message: 'No WebGL or WebGPU context in this frame.',
+				reason: 'no-context',
+			});
 			return;
 		}
 
@@ -89,9 +99,15 @@ export class CaptureController {
 			liveGPU.length ? `${liveGPU.length} WebGPU` : null,
 		].filter(Boolean).join(', ');
 
+		// Every context this frame ever had is lost — typically a capability
+		// probe the page created and discarded before the real viewer started.
+		// Stay armed: adoptContext() picks up whatever it creates next.
 		this.setStage(Stage.ARMED, {
-			message: `Armed on ${kinds} context${total === 1 ? '' : 's'}`,
+			message: total
+				? `Armed on ${kinds} context${total === 1 ? '' : 's'}`
+				: 'Waiting for the page to create a graphics context.',
 			contexts: total,
+			waiting: total === 0,
 		});
 
 		this._armFallback(settings);
@@ -264,7 +280,11 @@ export class CaptureController {
 				? 'The page is animating, but no draw calls reached the capture. Its renderer may run in a worker or on an OffscreenCanvas, which this cannot reach.'
 				: 'The page drew nothing for 30 seconds. Interact with the scene and trigger the capture again.';
 
-			log.warn('capture', message, { framesObserved: this.framesObserved, atArm: this._framesAtArm });
+			// setStage logs the message itself; keep the numbers, not a duplicate line.
+			log.debug('capture', 'arm timeout', {
+				framesObserved: this.framesObserved,
+				framesAtArm: this._framesAtArm,
+			});
 			for (const ripper of rippers) ripper.cancel();
 			for (const ripper of gpuRippers) ripper.cancel();
 			this.busy = false;
@@ -273,6 +293,24 @@ export class CaptureController {
 				reason: drew ? 'no-draws' : 'no-frame',
 			});
 		}, ARM_TIMEOUT_MS);
+	}
+
+	/**
+	 * Arm a context that appeared after the trigger.
+	 *
+	 * Pages create their real rendering context well after load — behind a
+	 * capability probe, a lazy import, or a user gesture. Without this, arming
+	 * only ever covered contexts that happened to exist at the instant the user
+	 * pressed the button, and a trigger a moment too early failed permanently.
+	 */
+	adoptContext(ripper) {
+		if (!this.busy || this.cancelled || !ripper) return;
+		log.info('capture', 'adopting a context created after the trigger');
+		ripper.arm(getSettings());
+		this.setStage(Stage.ARMED, {
+			message: 'Context created — waiting for the next frame.',
+			waiting: true,
+		});
 	}
 
 	_anyCapturing() {

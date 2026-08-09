@@ -46,6 +46,9 @@ onSettingsChanged(settings => {
 const captureHooks = {
 	onFrameCaptured: () => {},
 	onDrawWhileArmed: () => controller.noteDrawWhileArmed(),
+	// Pages often create their real context after a capability probe or a lazy
+	// import, so a trigger a moment too early must not fail permanently.
+	onContextCreated: ripper => controller.adoptContext(ripper),
 };
 
 installContextHook(captureHooks);
@@ -54,7 +57,7 @@ controller.installFrameHook();
 
 // ------------------------------------------------------------------ triggers
 
-onTrigger(() => controller.trigger());
+onTrigger(payload => controller.trigger(payload));
 onCancel(() => controller.cancel());
 
 /** Typing in a page should never fire a capture. */
@@ -83,7 +86,9 @@ window.addEventListener('keydown', event => {
 
 	event.preventDefault();
 	log.info('capture', 'hotkey pressed');
-	controller.trigger();
+	// Not a broadcast: the user was focused on this frame, so a missing context
+	// here is worth reporting rather than staying quiet.
+	controller.trigger({ source: 'hotkey' });
 }, true);
 
 // ------------------------------------------------------------- diagnostics

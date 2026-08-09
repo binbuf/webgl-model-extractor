@@ -298,6 +298,84 @@ test('a cached requestAnimationFrame reference still yields a capture', async ()
 	await page.close();
 });
 
+test('a context created after the trigger is adopted', async () => {
+	// Sketchfab's shape on a slow load: a capability-probe context is created
+	// and lost, and the real one appears later. Triggering in that window used
+	// to fail permanently with "context lost".
+	const page = await context.newPage();
+	await page.goto('/late-context.html');
+	await page.waitForFunction(() => window.PROBE_LOST === true);
+
+	await page.evaluate(() => {
+		window.__statuses = [];
+		window.__captured = null;
+		window.addEventListener('message', event => {
+			const data = event.data;
+			if (data?.channel !== 'webgl-ripper') return;
+			if (data.type === 'main:status') window.__statuses.push(data.payload);
+			if (data.type === 'main:download') window.__captured = data.payload;
+		});
+	});
+
+	// Trigger while the only context in the frame is a lost probe.
+	await page.evaluate(() => window.__webglRipper.capture());
+	await page.waitForFunction(
+		() => window.__statuses.some(s => s.waiting === true),
+		null,
+		{ timeout: 10_000 }
+	);
+	expect(
+		await page.evaluate(() => window.__statuses.some(s => s.stage === 'failed')),
+		'a lost probe context must not fail the capture outright'
+	).toBe(false);
+
+	// The real viewer starts up.
+	await page.evaluate(() => window.startViewer());
+	await page.waitForFunction(() => window.__captured !== null, null, { timeout: 15_000 });
+
+	const bytes = await page.evaluate(async () => {
+		const response = await fetch(window.__captured.url);
+		return Array.from(new Uint8Array(await response.arrayBuffer()));
+	});
+
+	const { json, bin } = parseGLB(bytes);
+	expect(json.meshes).toHaveLength(1);
+	const positions = readAccessor(json, bin, json.meshes[0].primitives[0].attributes.POSITION);
+	expect(Array.from(positions)).toEqual([0, 0.5, 0, -0.5, -0.5, 0, 0.5, -0.5, 0]);
+
+	await page.close();
+});
+
+test('a frame with no context stays silent on a broadcast trigger', async () => {
+	// The trigger reaches every frame in the tab. Frames without a canvas must
+	// not report failure, or their status overwrites the capturing frame's in
+	// the popup and badge.
+	const page = await context.newPage();
+	await page.goto('/no-canvas.html');
+	await page.waitForFunction(() => typeof window.__webglRipper === 'object');
+
+	const statuses = await page.evaluate(async () => {
+		const seen = [];
+		window.addEventListener('message', event => {
+			const data = event.data;
+			if (data?.channel === 'webgl-ripper' && data.type === 'main:status') seen.push(data.payload);
+		});
+
+		// Mimic the worker broadcast rather than the in-page hotkey.
+		window.postMessage({
+			channel: 'webgl-ripper',
+			type: 'bridge:trigger-capture',
+			payload: { source: 'popup' },
+		}, '*');
+
+		await new Promise(resolve => setTimeout(resolve, 1200));
+		return seen;
+	});
+
+	expect(statuses.some(s => s.stage === 'failed'), 'must not report failure').toBe(false);
+	await page.close();
+});
+
 test('capturing does not disturb what the page renders', async () => {
 	const page = await context.newPage();
 	await page.goto('/webgl1-cube.html');

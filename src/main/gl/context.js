@@ -40,6 +40,7 @@ function attach(gl, contextType, hooks) {
 	rippers.push(ripper);
 	log.info('hooks', `attached to a ${isWebGL2 ? 'WebGL2' : 'WebGL'} context (${rippers.length} total in this frame)`);
 	onRipperCreated(ripper);
+	hooks.onContextCreated?.(ripper);
 	return ripper;
 }
 
