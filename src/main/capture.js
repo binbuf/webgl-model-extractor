@@ -348,13 +348,43 @@ export class CaptureController {
 			return;
 		}
 
-		this.setStage(Stage.READING_TEXTURES, { message: 'Encoding textures', draws: totalDraws });
+		// Texture readback is the single most expensive thing a capture does: a
+		// GPU stall and a width x height x 4 allocation apiece. It runs here,
+		// outside the page's frame callback, yielding between each texture so
+		// the tab stays responsive and this overlay can actually repaint.
+		const pendingTextures = results.reduce((sum, r) => sum + (r.collector?.pendingCount ?? 0), 0);
+
+		if (pendingTextures) {
+			this.setStage(Stage.READING_TEXTURES, {
+				message: `Reading textures 0/${pendingTextures}`,
+				draws: totalDraws,
+				progress: { done: 0, total: pendingTextures },
+			});
+
+			let completed = 0;
+			for (const result of results) {
+				if (this.cancelled) break;
+				await result.collector?.resolve(() => {
+					completed++;
+					this.setStage(Stage.READING_TEXTURES, {
+						message: `Reading textures ${completed}/${pendingTextures}`,
+						draws: totalDraws,
+						progress: { done: completed, total: pendingTextures },
+					});
+				});
+			}
+		}
+
+		if (this.cancelled) {
+			this.busy = false;
+			return;
+		}
+
+		this.setStage(Stage.ENCODING, { message: 'Encoding textures', draws: totalDraws });
 
 		const scene = new Scene();
 		const imageIndexByKey = new Map();
 
-		// Textures were read back synchronously during the frame; encoding is
-		// deferred to here so it never stalls the page mid-render.
 		for (const result of results) {
 			for (const entry of result.collector?.entries() ?? []) {
 				if (imageIndexByKey.has(entry.key)) continue;

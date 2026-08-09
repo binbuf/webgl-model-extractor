@@ -326,6 +326,57 @@ test('capture raises no GL errors in the page', async () => {
 	await page.close();
 });
 
+test('the page keeps rendering while textures are read back', async () => {
+	// Texture readback is a GPU stall plus a width x height x 4 allocation per
+	// texture. Doing it inside the page's frame callback froze the tab solid —
+	// including the progress overlay, which then could not paint to explain why.
+	const page = await context.newPage();
+	await page.goto('/many-textures.html');
+	await page.waitForFunction(() => window.FRAMES > 3);
+
+	const expected = await page.evaluate(() => window.EXPECTED);
+
+	await page.evaluate(() => {
+		window.__captured = null;
+		window.__framesAtTrigger = window.FRAMES;
+		window.__stages = [];
+		window.addEventListener('message', event => {
+			const data = event.data;
+			if (data?.channel !== 'webgl-ripper') return;
+			if (data.type === 'main:download') window.__captured = data.payload;
+			if (data.type === 'main:status') window.__stages.push(data.payload);
+		});
+		window.__webglRipper.capture();
+	});
+
+	await page.waitForFunction(() => window.__captured !== null, null, { timeout: 25_000 });
+
+	const observed = await page.evaluate(() => ({
+		framesDuringCapture: window.FRAMES - window.__framesAtTrigger,
+		sawTextureProgress: window.__stages.some(s => s.progress?.total > 1),
+		maxProgress: Math.max(0, ...window.__stages.map(s => s.progress?.done ?? 0)),
+	}));
+
+	// If the main thread were blocked, the page could not have advanced frames.
+	expect(
+		observed.framesDuringCapture,
+		'the page must keep animating through the capture'
+	).toBeGreaterThan(3);
+
+	// And the overlay must have received incremental progress to display.
+	expect(observed.sawTextureProgress, 'texture progress must be reported incrementally').toBe(true);
+	expect(observed.maxProgress).toBeGreaterThanOrEqual(expected.textureCount);
+
+	const bytes = await page.evaluate(async () => {
+		const response = await fetch(window.__captured.url);
+		return Array.from(new Uint8Array(await response.arrayBuffer()));
+	});
+	const { json } = parseGLB(bytes);
+	expect(json.images, 'every distinct texture must be captured').toHaveLength(expected.textureCount);
+
+	await page.close();
+});
+
 test('an on-demand viewer stays armed while idle and fires once it draws', async () => {
 	// This is the Sketchfab shape: the viewer renders one frame and then stops
 	// until you touch it. Arming must persist across idle frames rather than

@@ -70,11 +70,21 @@ export class GLState {
 		/** WebGLShader -> type */
 		this.shaderType = new WeakMap();
 
-		/** attribute location -> { size, type, stride, offset, normalized, divisor } */
-		this.attribPointers = [];
-		this.attribDivisors = [];
-
+		/**
+		 * Attribute state per vertex array object.
+		 *
+		 * Querying this live costs seven synchronous getVertexAttrib round trips
+		 * per attribute per draw — tens of thousands of blocking GPU queries on a
+		 * scene with a few thousand draw calls, which is enough to lock the tab.
+		 * We already see every call that changes this state, so we mirror it and
+		 * key it by VAO, since enable state and pointers are per-VAO. Anything we
+		 * have not observed falls back to a live query.
+		 */
+		this.vaoAttribs = new Map();
 		this.currentVAO = null;
+		/** How often the shadow answered vs needing a driver round trip. */
+		this.attribFastPath = 0;
+		this.attribSlowPath = 0;
 		this.viewport = { x: 0, y: 0, width: 0, height: 0 };
 	}
 
@@ -305,22 +315,55 @@ export class GLState {
 
 	// ---------------------------------------------------------- attributes
 
+	/** Attribute records for the currently bound VAO, created on demand. */
+	_currentAttribs() {
+		let attribs = this.vaoAttribs.get(this.currentVAO);
+		if (!attribs) {
+			attribs = new Map();
+			this.vaoAttribs.set(this.currentVAO, attribs);
+		}
+		return attribs;
+	}
+
+	_attribRecord(index) {
+		const attribs = this._currentAttribs();
+		let record = attribs.get(index);
+		if (!record) {
+			record = { enabled: false, buffer: null, divisor: 0, pointer: null };
+			attribs.set(index, record);
+		}
+		return record;
+	}
+
+	bindVertexArray(vao) {
+		this.currentVAO = vao ?? null;
+	}
+
 	setAttribPointer(index, descriptor) {
-		this.attribPointers[index] = descriptor;
+		const record = this._attribRecord(index);
+		record.pointer = descriptor;
+		// vertexAttribPointer captures whatever is bound to ARRAY_BUFFER at the
+		// moment of the call; that association is what the draw later uses.
+		record.buffer = this.getBoundBuffer(this.gl.ARRAY_BUFFER);
+	}
+
+	setAttribEnabled(index, enabled) {
+		this._attribRecord(index).enabled = enabled;
 	}
 
 	setAttribDivisor(index, divisor) {
-		this.attribDivisors[index] = divisor;
+		this._attribRecord(index).divisor = divisor;
 	}
 
 	getAttribDivisor(index) {
-		// Query live where possible; VAOs make our shadow copy unreliable.
+		const record = this._currentAttribs().get(index);
+		if (record) return record.divisor;
 		const gl = this.gl;
 		if (this.isWebGL2) {
 			try { return gl.getVertexAttrib(index, gl.VERTEX_ATTRIB_ARRAY_DIVISOR) || 0; }
 			catch { /* fall through */ }
 		}
-		return this.attribDivisors[index] ?? 0;
+		return 0;
 	}
 
 	/**
@@ -330,8 +373,29 @@ export class GLState {
 	 * copy goes stale the moment the app binds a different VAO.
 	 */
 	getAttribState(index) {
+		// Fast path: everything came from calls we intercepted, so no driver
+		// round trip is needed. This is the difference between a responsive
+		// capture and a frozen tab on a scene with thousands of draws.
+		const record = this._currentAttribs().get(index);
+		if (record?.pointer && record.buffer) {
+			this.attribFastPath++;
+			return {
+				enabled: record.enabled,
+				buffer: record.buffer,
+				size: record.pointer.size,
+				type: record.pointer.type,
+				normalized: record.pointer.normalized,
+				stride: record.pointer.stride,
+				offset: record.pointer.offset,
+				divisor: record.divisor,
+			};
+		}
+
+		// Anything we did not observe — an extension path, or state set before we
+		// attached — still has to be asked for directly.
 		const gl = this.gl;
 		try {
+			this.attribSlowPath++;
 			return {
 				enabled: gl.getVertexAttrib(index, gl.VERTEX_ATTRIB_ARRAY_ENABLED),
 				buffer: gl.getVertexAttrib(index, gl.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING),

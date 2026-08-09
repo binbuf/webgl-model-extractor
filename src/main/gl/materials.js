@@ -80,8 +80,19 @@ export function slotForUniform(name) {
 	return null;
 }
 
+/** Let the browser paint and run input between units of work. */
+function yieldToBrowser() {
+	return new Promise(resolve => setTimeout(resolve, 0));
+}
+
 /**
  * Collects texture pixels once per capture and hands out stable image keys.
+ *
+ * Readback is *deferred*. Doing it inside the draw hook meant a blit, a
+ * synchronous readPixels stall and a width x height x 4 allocation — up to
+ * 268MB apiece — all inside the page's own frame callback, so the tab froze
+ * solid and no overlay update could paint. Draws now only note which texture
+ * they need; resolve() reads them afterwards, yielding between each.
  */
 export class TextureCollector {
 	constructor(gl, state, reader, settings) {
@@ -89,14 +100,18 @@ export class TextureCollector {
 		this.state = state;
 		this.reader = reader;
 		this.settings = settings;
-		/** WebGLTexture -> { key, pixels, width, height } | null (known-failed) */
+		/** WebGLTexture -> entry (pixels filled in by resolve) | null if rejected */
 		this.cache = new Map();
 		this.skipped = 0;
 		this.read = 0;
 		this._nextKey = 0;
+		this._pending = [];
 	}
 
-	/** @returns {{key: string, pixels: Uint8Array, width: number, height: number}|null} */
+	/**
+	 * Note that a texture is needed. Cheap: no GL work happens here.
+	 * @returns {{key: string}|null}
+	 */
 	acquire(texture) {
 		if (!texture) return null;
 		if (this.cache.has(texture)) return this.cache.get(texture);
@@ -121,73 +136,125 @@ export class TextureCollector {
 			return null;
 		}
 
-		const pixels = this.reader.read(texture, width, height, {
-			flip: this.settings.unflipTextures,
-			method: this.settings.textureReadback,
-		});
-
-		if (!pixels) {
-			log.debug('textures', `readback returned nothing for a ${width}x${height} texture`);
-			this.cache.set(texture, null);
-			this.skipped++;
-			return null;
-		}
-
-		if (isBlank(pixels)) {
-			log.debug('textures', `readback produced a fully transparent ${width}x${height} image; dropping`);
-			this.cache.set(texture, null);
-			this.skipped++;
-			return null;
-		}
-
 		const entry = {
 			key: `tex_${this._nextKey++}`,
-			pixels,
+			texture,
 			width,
 			height,
 			inferredSize: inferred,
+			pixels: null,
 		};
 		this.cache.set(texture, entry);
-		this.read++;
-		if (inferred) {
-			log.debug('textures', `used fallback size ${width}x${height}; true dimensions were never observed`);
-		}
+		this._pending.push(entry);
 		return entry;
 	}
 
+	get pendingCount() {
+		return this._pending.length;
+	}
+
+	/**
+	 * Read every noted texture, yielding to the browser between each so the page
+	 * keeps painting and the progress overlay stays live.
+	 *
+	 * @param {(done: number, total: number) => void} onProgress
+	 */
+	async resolve(onProgress) {
+		const total = this._pending.length;
+		let done = 0;
+
+		for (const entry of this._pending) {
+			if (this.cancelled) break;
+
+			try {
+				const pixels = this.reader.read(entry.texture, entry.width, entry.height, {
+					flip: this.settings.unflipTextures,
+					method: this.settings.textureReadback,
+				});
+
+				if (!pixels) {
+					log.debug('textures', `readback returned nothing for a ${entry.width}x${entry.height} texture`);
+					this.cache.set(entry.texture, null);
+					this.skipped++;
+				} else if (isBlank(pixels)) {
+					log.debug('textures', `readback produced a fully transparent ${entry.width}x${entry.height} image; dropping`);
+					this.cache.set(entry.texture, null);
+					this.skipped++;
+				} else {
+					entry.pixels = pixels;
+					this.read++;
+					if (entry.inferredSize) {
+						log.debug('textures', `used fallback size ${entry.width}x${entry.height}; true dimensions were never observed`);
+					}
+				}
+			} catch (error) {
+				log.debug('textures', 'texture readback threw:', error);
+				this.cache.set(entry.texture, null);
+				this.skipped++;
+			}
+
+			done++;
+			onProgress?.(done, total);
+			// The texture reference is no longer needed and would otherwise pin
+			// a GPU resource for the lifetime of the capture.
+			entry.texture = null;
+			await yieldToBrowser();
+		}
+
+		this._pending = [];
+	}
+
 	entries() {
-		return [...this.cache.values()].filter(Boolean);
+		return [...this.cache.values()].filter(entry => entry && entry.pixels);
 	}
 }
+
+export { yieldToBrowser };
 
 /**
  * Build a material description for the currently bound program.
  *
  * @returns {{textures: object, key: string, name: string}|null}
  */
-export function extractMaterial(gl, state, program, uniforms, collector) {
+export function extractMaterial(gl, state, program, uniforms, collector, samplerCache) {
 	if (!program || !uniforms?.length) return null;
 
 	const textures = {};
 	const parts = [];
 
-	for (const uniform of uniforms) {
-		if (uniform.type !== gl.SAMPLER_2D) continue;
-
-		const slot = slotForUniform(uniform.name);
-		if (!slot) {
-			log.trace('materials', 'unmapped sampler uniform:', uniform.name);
-			continue;
+	// Sampler uniform locations are stable for a linked program, and
+	// getUniformLocation is a synchronous driver query. Resolving them once per
+	// program instead of once per draw removes thousands of round trips from a
+	// scene with many draw calls.
+	let samplers = samplerCache?.get(program);
+	if (!samplers) {
+		samplers = [];
+		for (const uniform of uniforms) {
+			if (uniform.type !== gl.SAMPLER_2D) continue;
+			const slot = slotForUniform(uniform.name);
+			if (!slot) {
+				log.trace('materials', 'unmapped sampler uniform:', uniform.name);
+				continue;
+			}
+			try {
+				const location = gl.getUniformLocation(program, uniform.name);
+				if (location) samplers.push({ name: uniform.name, slot, location });
+			} catch (error) {
+				log.trace('materials', `could not locate sampler ${uniform.name}:`, error);
+			}
 		}
+		samplerCache?.set(program, samplers);
+	}
+
+	for (const sampler of samplers) {
+		const slot = sampler.slot;
 		if (textures[slot] !== undefined) continue;
 
 		let unit;
 		try {
-			const location = gl.getUniformLocation(program, uniform.name);
-			if (!location) continue;
-			unit = gl.getUniform(program, location);
+			unit = gl.getUniform(program, sampler.location);
 		} catch (error) {
-			log.trace('materials', `could not read sampler ${uniform.name}:`, error);
+			log.trace('materials', `could not read sampler ${sampler.name}:`, error);
 			continue;
 		}
 

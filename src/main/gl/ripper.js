@@ -54,8 +54,11 @@ export class GLRipper {
 		this.bufferCache = new Map();
 		/** WebGLProgram -> reflection + shader semantics. */
 		this.programInfo = new WeakMap();
+		/** WebGLProgram -> resolved sampler uniform locations. */
+		this.samplerCache = new WeakMap();
 
 		this.clearCount = 0;
+		this.captureMs = 0;
 		this.stats = {
 			draws: 0, skippedNoPosition: 0, skippedMode: 0,
 			skippedImplausible: 0, unknownAttributes: new Set(),
@@ -88,6 +91,9 @@ export class GLRipper {
 		this.draws = [];
 		this.bufferCache.clear();
 		this.collector = new TextureCollector(this.gl, this.state, this.reader, this.settings);
+		this.captureMs = 0;
+		this.state.attribFastPath = 0;
+		this.state.attribSlowPath = 0;
 		this.stats = {
 			draws: 0, skippedNoPosition: 0, skippedMode: 0,
 			skippedImplausible: 0, unknownAttributes: new Set(),
@@ -105,8 +111,13 @@ export class GLRipper {
 			stats: {
 				...this.stats,
 				unknownAttributes: [...this.stats.unknownAttributes],
-				texturesRead: this.collector?.read ?? 0,
-				texturesSkipped: this.collector?.skipped ?? 0,
+				texturesPending: this.collector?.pendingCount ?? 0,
+				// Where the frame went. If captureMs is large, the freeze is
+				// draw-time work; if it is small, the cost is downstream.
+				captureMs: Math.round(this.captureMs),
+				buffersRead: this.bufferCache.size,
+				attribFastPath: this.state.attribFastPath,
+				attribSlowPath: this.state.attribSlowPath,
 			},
 		};
 
@@ -197,7 +208,23 @@ export class GLRipper {
 
 	// ---------------------------------------------------------- draw capture
 
-	_capture({ mode, first, count, indexType, indexByteOffset, instanceCount }) {
+	_capture(draw) {
+		if (!this.capturing) {
+			if (this.armed) this.onDrawWhileArmed();
+			if (!this.capturing) return;
+		}
+		// Draw-time work happens inside the page's own frame callback, so its
+		// cost is the page's frame time. Measured so a slow capture reports
+		// where the time went instead of just feeling frozen.
+		const started = performance.now();
+		try {
+			this._captureInner(draw);
+		} finally {
+			this.captureMs += performance.now() - started;
+		}
+	}
+
+	_captureInner({ mode, first, count, indexType, indexByteOffset, instanceCount }) {
 		if (!this.capturing) {
 			// A draw arriving while armed means the page is rendering by some
 			// route our frame hook did not see. Open the frame here so this draw
@@ -307,7 +334,7 @@ export class GLRipper {
 		// --- material ------------------------------------------------------
 		let material = null;
 		if (this.settings?.captureTextures && this.collector) {
-			material = extractMaterial(gl, this.state, program, info.uniforms, this.collector);
+			material = extractMaterial(gl, this.state, program, info.uniforms, this.collector, this.samplerCache);
 		}
 
 		// --- transform -----------------------------------------------------
@@ -458,6 +485,12 @@ export class GLRipper {
 			},
 
 			// --- attribute state
+			// Enable state and pointers are per-VAO, so the VAO binding has to be
+			// tracked for the shadow to mean anything.
+			bindVertexArray: (_ctx, [vao]) => { state.bindVertexArray(vao); },
+			bindVertexArrayOES: (_ctx, [vao]) => { state.bindVertexArray(vao); },
+			enableVertexAttribArray: (_ctx, [index]) => { state.setAttribEnabled(index, true); },
+			disableVertexAttribArray: (_ctx, [index]) => { state.setAttribEnabled(index, false); },
 			vertexAttribPointer: (_ctx, [index, size, type, normalized, stride, offset]) => {
 				state.setAttribPointer(index, { size, type, normalized, stride, offset });
 			},
