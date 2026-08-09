@@ -479,6 +479,7 @@ export class CaptureController {
 
 		const stats = scene.stats;
 		log.info('export', 'scene assembled', stats);
+		reportGeometry(results, scene);
 
 		this.setStage(Stage.ENCODING, { message: 'Encoding file', stats });
 
@@ -501,6 +502,95 @@ export class CaptureController {
 		});
 
 		sendDiagnostics(log.dump({ filename, ...stats }));
+	}
+}
+
+/** Human-readable names for the GL types an attribute can be stored as. */
+const GL_TYPE_NAMES = {
+	0x1400: 'BYTE', 0x1401: 'UNSIGNED_BYTE', 0x1402: 'SHORT', 0x1403: 'UNSIGNED_SHORT',
+	0x1404: 'INT', 0x1405: 'UNSIGNED_INT', 0x1406: 'FLOAT', 0x140b: 'HALF_FLOAT',
+	0x8d9f: 'INT_2_10_10_10_REV', 0x8368: 'UNSIGNED_INT_2_10_10_10_REV',
+};
+
+/**
+ * Report what the captured geometry actually looks like.
+ *
+ * Two very different problems present identically as "the model is
+ * unintelligible": vertex positions stored quantized and expanded by a decode
+ * uniform in the shader (which exports as a blob crammed into a small range),
+ * and objects placed by a transform we did not find or applied wrongly (which
+ * exports as coherent pieces in the wrong places). They need opposite fixes, so
+ * the distinguishing facts are logged rather than guessed at.
+ */
+function reportGeometry(results, scene) {
+	const draws = results.flatMap(r => r.draws);
+	if (!draws.length) return;
+
+	const positionTypes = new Map();
+	let withTransform = 0;
+	let modelViewOnly = 0;
+	const uniformNames = new Set();
+
+	for (const draw of draws) {
+		const source = draw.sourceTypes?.[Semantic.POSITION];
+		if (source) {
+			const label = `${GL_TYPE_NAMES[source.glType] ?? source.glType}${source.normalized ? ' normalized' : ''} x${source.components}`;
+			positionTypes.set(label, (positionTypes.get(label) ?? 0) + 1);
+		}
+		if (draw.transform) {
+			withTransform++;
+			if (draw.transform.isModelView) modelViewOnly++;
+		}
+		for (const name of draw.mat4Uniforms ?? []) uniformNames.add(name);
+	}
+
+	// Bounds across the whole scene, and the largest single mesh, sampled.
+	let min = [Infinity, Infinity, Infinity];
+	let max = [-Infinity, -Infinity, -Infinity];
+	for (const mesh of scene.meshes) {
+		const position = mesh.attributes[Semantic.POSITION];
+		if (!position) continue;
+		const array = position.array;
+		const step = Math.max(3, Math.floor(array.length / 3000) * 3);
+		for (let i = 0; i + 2 < array.length; i += step) {
+			for (let c = 0; c < 3; c++) {
+				if (array[i + c] < min[c]) min[c] = array[i + c];
+				if (array[i + c] > max[c]) max[c] = array[i + c];
+			}
+		}
+	}
+
+	const extent = max.map((v, i) => v - min[i]);
+	const round = n => (Number.isFinite(n) ? Number(n.toFixed(3)) : null);
+
+	const report = {
+		positionStorage: Object.fromEntries(positionTypes),
+		sceneMin: min.map(round),
+		sceneMax: max.map(round),
+		extent: extent.map(round),
+		drawsWithTransform: withTransform,
+		drawsUsingModelViewOnly: modelViewOnly,
+		drawsTotal: draws.length,
+		mat4Uniforms: [...uniformNames].slice(0, 24),
+	};
+
+	log.info('geometry', 'geometry report', report);
+
+	// Volunteer the interpretation, since these numbers only mean something in
+	// combination.
+	const quantized = [...positionTypes.keys()].some(k => !k.startsWith('FLOAT'));
+	const tiny = extent.every(v => Number.isFinite(v) && v > 0 && v <= 2.001);
+
+	if (quantized) {
+		log.warn('geometry', `positions are stored as ${[...positionTypes.keys()].join(', ')} rather than FLOAT — this mesh is quantized and the shader expands it with a decode uniform, so the exported coordinates are pre-decode`);
+	} else if (tiny) {
+		log.warn('geometry', `the whole scene fits within ${report.extent.join(' x ')} units, which usually means positions are normalized and decoded in the shader`);
+	}
+
+	if (!withTransform && draws.length > 1) {
+		log.warn('geometry', 'no per-object transform was found for any draw, so every mesh is exported at the origin');
+	} else if (modelViewOnly) {
+		log.warn('geometry', `${modelViewOnly} draws were placed with a modelView matrix, so those are in camera space`);
 	}
 }
 

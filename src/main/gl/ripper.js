@@ -290,6 +290,7 @@ export class GLRipper {
 
 		// --- vertex attributes --------------------------------------------
 		const attributes = {};
+		const sourceTypes = {};
 		const instanceAttributes = [];
 
 		for (const attribute of info.attributes) {
@@ -317,6 +318,12 @@ export class GLRipper {
 			if (attributes[semantic]) continue;
 
 			attributes[semantic] = data;
+			sourceTypes[semantic] = {
+				glType: live.type,
+				normalized: Boolean(live.normalized),
+				components: live.size,
+				stride: live.stride,
+			};
 			dedupeParts.push(
 				`${semantic}:${this.state.bufferId(live.buffer)}:${live.offset}:${live.stride}:${live.type}`
 			);
@@ -374,6 +381,13 @@ export class GLRipper {
 			material,
 			transform,
 			skin,
+			// Kept for the geometry report: a quantized mesh and a mis-transformed
+			// mesh both look wrong, but need opposite fixes, and the source
+			// attribute type plus the uniforms in play distinguish them.
+			sourceTypes,
+			mat4Uniforms: info.uniforms
+				.filter(u => u.type === gl.FLOAT_MAT4)
+				.map(u => u.name),
 			instanceCount: instanceCount ?? 1,
 			instanceMatrices,
 			dedupeKey: this.settings?.dedupeMeshes ? dedupeParts.join('|') : null,
